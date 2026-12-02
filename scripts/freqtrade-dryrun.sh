@@ -271,6 +271,7 @@ cmd_stop() {
 
 cmd_reset() {
   cmd_stop || true
+  mkdir -p "$USERDIR/logs"
   rm -f "$DB" "$DB-shm" "$DB-wal" "$PIDFILE"
   : > "$LOG"
   echo "dry-run state wiped ($USERDIR)"

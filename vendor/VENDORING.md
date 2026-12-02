@@ -127,6 +127,24 @@ Harness details worth knowing:
   Use `reset` between experiments so simulated trades and wallet history do not carry
   over. This is still not a profitability test.
 
+## CI
+
+`.github/workflows/dryrun-verify.yml` runs the gate on pull requests and pushes that
+touch the harness, the pin, or the vendoring docs (plus manual dispatch):
+
+1. `scripts/fetch-freqtrade.sh --install` on Python 3.12 (pip downloads cached, venv
+   rebuilt every run so a stale editable install cannot mask a bad checkout)
+2. prints exchange reachability for diagnostics
+3. `scripts/freqtrade-dryrun.sh verify 180`, which fails the job on startup errors,
+   early exit, a logged ` - ERROR - ` line, or no closed trade in sqlite
+4. uploads `var/freqtrade-dryrun/logs/dryrun.log` as an artifact, always
+
+Repo variables `FREQTRADE_DRYRUN_EXCHANGE` (default `okx`) and `FREQTRADE_DRYRUN_PAIR`
+(default `BTC/USDT`) let CI use another venue without editing the workflow. GitHub
+runners are US-hosted and some exchanges geo-block them (Binance answers 451 from
+here); if OKX does too, set the variable or the step fails clearly at the
+reachability log.
+
 ## Updating
 
 ```bash

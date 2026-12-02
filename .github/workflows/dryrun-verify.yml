@@ -1,0 +1,86 @@
+name: Dry-run harness
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - "scripts/freqtrade-dryrun.sh"
+      - "scripts/fetch-freqtrade.sh"
+      - "scripts/strategies/**"
+      - "vendor/freqtrade.pin"
+      - "vendor/VENDORING.md"
+      - ".github/workflows/dryrun-verify.yml"
+  pull_request:
+    paths:
+      - "scripts/freqtrade-dryrun.sh"
+      - "scripts/fetch-freqtrade.sh"
+      - "scripts/strategies/**"
+      - "vendor/freqtrade.pin"
+      - "vendor/VENDORING.md"
+      - ".github/workflows/dryrun-verify.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dryrun-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-live-loop:
+    name: freqtrade live loop (dry-run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Only pip's download cache is reused. The venv itself is rebuilt every run so
+      # a stale editable install can never mask a broken engine checkout.
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py312-${{ hashFiles('vendor/freqtrade.pin') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py312-
+
+      - name: Materialise vendored engine and venv
+        run: bash scripts/fetch-freqtrade.sh --install
+
+      # Public market data is required; print what the runner can actually reach so a
+      # geo-blocked exchange is obvious in the log instead of looking like a bot bug.
+      - name: Exchange reachability
+        run: |
+          for url in \
+            https://www.okx.com/api/v5/public/time \
+            https://api.binance.com/api/v3/time \
+            https://api.kraken.com/0/public/Time; do
+            printf '%s -> ' "$url"
+            curl -sS -m 20 -o /dev/null -w '%{http_code}\n' "$url" || echo "unreachable"
+          done
+
+      # Gates on: startup, RUNNING state, forced entry, forced exit, a closed row in
+      # sqlite and no ERROR lines. Repo variables can point CI at another exchange or
+      # pair without editing this file.
+      - name: Verify live loop
+        env:
+          EXCHANGE: ${{ vars.FREQTRADE_DRYRUN_EXCHANGE || 'okx' }}
+          PAIR: ${{ vars.FREQTRADE_DRYRUN_PAIR || 'BTC/USDT' }}
+          TIMEFRAME: "5m"
+        run: bash scripts/freqtrade-dryrun.sh verify 180
+
+      - name: Upload harness log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: freqtrade-dryrun-log
+          path: var/freqtrade-dryrun/logs/dryrun.log
+          if-no-files-found: ignore
+          retention-days: 7
