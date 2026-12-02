@@ -149,7 +149,25 @@ PY
   echo "${out:-0}"
 }
 
-db_latest() {
+db_closed_count() {
+  [[ -f "$DB" ]] || { echo 0; return 0; }
+  local out
+  out="$(
+    "$FT_PY" - "$DB" <<'PY' 2>/dev/null || true
+import sqlite3
+import sys
+
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+try:
+    print(con.execute("SELECT COUNT(*) FROM trades WHERE is_open = 0").fetchone()[0])
+except sqlite3.Error:
+    print(0)
+PY
+  )"
+  echo "${out:-0}"
+}
+
+db_latest_closed() {
   [[ -f "$DB" ]] || { echo "none"; return 0; }
   "$FT_PY" - "$DB" <<'PY' 2>/dev/null || echo "unreadable"
 import sqlite3
@@ -157,11 +175,12 @@ import sys
 
 con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 row = con.execute(
-    "SELECT id, pair, is_open, open_rate, amount, enter_tag FROM trades ORDER BY id DESC LIMIT 1"
+    "SELECT id, pair, open_rate, close_rate, amount, close_profit_abs, exit_reason, close_date "
+    "FROM trades WHERE is_open = 0 ORDER BY id DESC LIMIT 1"
 ).fetchone()
 print(
-    f"id={row[0]} pair={row[1]} open={bool(row[2])} "
-    f"rate={row[3]:.2f} amount={row[4]:.8f} tag={row[5]}"
+    f"id={row[0]} pair={row[1]} open_rate={row[2]:.2f} close_rate={row[3]:.2f} "
+    f"amount={row[4]:.8f} profit_abs={row[5]:+.4f} exit_reason={row[6]} closed_at={row[7]}"
 )
 PY
 }
@@ -220,7 +239,7 @@ cmd_status() {
   echo "uptime: $(ps -o etime= -p "$pid" | tr -d ' ')"
   echo "heartbeats: $(grep -c 'Bot heartbeat' "$LOG" 2>/dev/null || true)"
   echo "trade signals: $(grep -cE 'Buy signal|Long signal|Short signal|signal found' "$LOG" 2>/dev/null || true)"
-  echo "trades in db: $(db_count)"
+  echo "trades in db: $(db_count) (closed: $(db_closed_count))"
   echo "errors: $(error_count)"
   echo "--- last log lines ---"
   tail -n 8 "$LOG"
@@ -296,13 +315,13 @@ cmd_verify() {
   FORCE_ENTRY=1
   cmd_reset >/dev/null
   cmd_start
-  local trades=0 deadline=$((SECONDS + secs))
+  local closed=0 deadline=$((SECONDS + secs))
   while ((SECONDS < deadline)); do
     sleep 5
-    trades="$(db_count)"
-    ((trades > 0)) && break
+    closed="$(db_closed_count)"
+    ((closed > 0)) && break
     if ! running_pid >/dev/null; then
-      echo "bot exited while waiting for a trade; last log lines:" >&2
+      echo "bot exited while waiting for a closed trade; last log lines:" >&2
       tail -n 20 "$LOG" >&2
       cmd_stop >/dev/null 2>&1 || true
       return 1
@@ -311,12 +330,12 @@ cmd_verify() {
 
   local errors detail
   errors="$(error_count)"
-  detail="$(db_latest)"
+  detail="$(db_latest_closed)"
   cmd_status || true
   cmd_stop
 
-  if ((trades == 0)); then
-    echo "FAIL: no trade persisted within ${secs}s (strategy=ForceEntryStrategy)" >&2
+  if ((closed == 0)); then
+    echo "FAIL: no closed trade within ${secs}s (entry and/or exit did not complete)" >&2
     return 1
   fi
   if ((errors > 0)); then
@@ -324,7 +343,7 @@ cmd_verify() {
     grep -E ' - ERROR - |Traceback' "$LOG" | tail -n 5 >&2
     return 1
   fi
-  echo "PASS: $trades simulated trade(s) persisted in sqlite -> $detail"
+  echo "PASS: $closed simulated trade(s) entered and closed in sqlite -> $detail"
   return 0
 }
 
