@@ -68,6 +68,42 @@ ccxt adapter refuses historic klines unless you use `--dl-trades`; OKX works and
 supplies ~180 days of 1h candles. Override with
 `EXCHANGE=... PAIR=... TIMEFRAME=... TIMERANGE=...`.
 
+## Dry-run trading harness (live loop, no funds)
+
+```bash
+bash scripts/freqtrade-dryrun.sh start       # background bot, detached (setsid)
+bash scripts/freqtrade-dryrun.sh status      # pid, uptime, heartbeats, signals, errors, log tail
+bash scripts/freqtrade-dryrun.sh logs        # follow the log
+bash scripts/freqtrade-dryrun.sh stop        # graceful SIGINT, escalates to SIGTERM
+bash scripts/freqtrade-dryrun.sh run 120     # start, watch for N seconds, report, stop
+bash scripts/freqtrade-dryrun.sh reset       # stop + wipe sqlite DB and log
+```
+
+This exercises the parts a backtest cannot: worker startup, live candle streaming,
+strategy evaluation in `RUNNING` state, the trade simulator and sqlite persistence.
+No keys are set and `dry_run: true`, so every fill is simulated against the
+`DRY_RUN_WALLET` (default 1,000 USDT).
+
+Observed run on 2026-12-02 (`run 45`, OKX `BTC/USDT` 5m): state `RUNNING`, five
+heartbeats at 10s intervals, 0 errors, clean SIGINT stop, no leftover process.
+
+Harness details worth knowing:
+
+- Scratch state is `var/freqtrade-dryrun/` (gitignored): generated config, copied
+  strategy, log, pidfile and `tradesv3.dryrun.sqlite`.
+- `initial_state: "running"` is set explicitly; freqtrade otherwise defaults to
+  `STOPPED` when the key is absent, and the loop only idles there.
+- The launcher enables job control (`set -m`) before backgrounding, because a
+  background job in a non-interactive shell inherits `SIGINT`/`SIGQUIT` as ignored and
+  Python keeps that, which makes the bot ignore `stop`/Ctrl-C.
+- `internals.heartbeat_interval` defaults to 60s; the harness sets 10s so short runs
+  visibly prove liveness. `process_throttle_secs` stays at 5s.
+- Env overrides: `EXCHANGE PAIR TIMEFRAME STAKE_AMOUNT DRY_RUN_WALLET
+  MAX_OPEN_TRADES READY_TIMEOUT`.
+- Signals depend on candle closes; a 45s window may legitimately show zero entries.
+  Use `reset` between experiments so simulated trades and wallet history do not carry
+  over. This is still not a profitability test.
+
 ## Updating
 
 ```bash

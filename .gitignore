@@ -22,6 +22,6 @@ secrets/
 vendor/freqtrade/
 # venv for the vendored engine (see vendor/VENDORING.md)
 .venv-freqtrade/
-# scratch state for freqtrade smoke test / backtests
-var/freqtrade/
+# scratch state for freqtrade smoke test, backtests and dry-run harness
+var/
 products/mcp-server-package/.mcpregistry_*
