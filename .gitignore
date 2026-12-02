@@ -18,4 +18,10 @@ products/mcp-server/mcp-publisher
 products/mcp-server/.mcpregistry_*
 mcp-publisher
 secrets/
+# Vendored third-party engine source (see vendor/VENDORING.md)
+vendor/freqtrade/
+# venv for the vendored engine (see vendor/VENDORING.md)
+.venv-freqtrade/
+# scratch state for freqtrade smoke test / backtests
+var/freqtrade/
 products/mcp-server-package/.mcpregistry_*

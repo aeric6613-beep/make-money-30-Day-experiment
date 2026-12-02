@@ -1,0 +1,7 @@
+# Pinned source for the vendored trading engine.
+# Materialise with: bash scripts/fetch-freqtrade.sh
+# Details and rationale: vendor/VENDORING.md
+REPO=https://github.com/freqtrade/freqtrade.git
+COMMIT=e0ccc1c9e514cd6fa7720ccc632f1160ae872e3c
+VERSION=2026.11-dev
+PINNED=2026-12-02
