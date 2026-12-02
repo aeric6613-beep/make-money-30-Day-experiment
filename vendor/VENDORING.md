@@ -134,16 +134,20 @@ touch the harness, the pin, or the vendoring docs (plus manual dispatch):
 
 1. `scripts/fetch-freqtrade.sh --install` on Python 3.12 (pip downloads cached, venv
    rebuilt every run so a stale editable install cannot mask a bad checkout)
-2. prints exchange reachability for diagnostics
-3. `scripts/freqtrade-dryrun.sh verify 180`, which fails the job on startup errors,
-   early exit, a logged ` - ERROR - ` line, or no closed trade in sqlite
+2. `scripts/freqtrade-pick-exchange.sh` selects a venue automatically: it probes
+   candidates through the engine's own ccxt (load markets, fetch five real candles
+   for the pair) and prints the first success from `okx kraken bybit gateio kucoin`,
+   logging why each earlier candidate failed
+3. `scripts/freqtrade-dryrun.sh verify 180` on that exchange, which fails the job on
+   startup errors, early exit, a logged ` - ERROR - ` line, or no closed trade in
+   sqlite
 4. uploads `var/freqtrade-dryrun/logs/dryrun.log` as an artifact, always
 
-Repo variables `FREQTRADE_DRYRUN_EXCHANGE` (default `okx`) and `FREQTRADE_DRYRUN_PAIR`
-(default `BTC/USDT`) let CI use another venue without editing the workflow. GitHub
-runners are US-hosted and some exchanges geo-block them (Binance answers 451 from
-here); if OKX does too, set the variable or the step fails clearly at the
-reachability log.
+GitHub runners are US-hosted and venues geo-block US IPs (Binance answers 451 from
+this host), so CI must not hardcode one exchange. The repo variable
+`FREQTRADE_DRYRUN_PAIR` (default `BTC/USDT`) changes the pair. Setting
+`FREQTRADE_DRYRUN_EXCHANGE` pins the probe to a single venue and fails the job if it
+is unusable — useful when deliberately testing one exchange, unnecessary otherwise.
 
 ## Updating
 

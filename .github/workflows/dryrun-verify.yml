@@ -54,24 +54,26 @@ jobs:
       - name: Materialise vendored engine and venv
         run: bash scripts/fetch-freqtrade.sh --install
 
-      # Public market data is required; print what the runner can actually reach so a
-      # geo-blocked exchange is obvious in the log instead of looking like a bot bug.
-      - name: Exchange reachability
+      # Public market data is required and GitHub runners are US-hosted, so venues
+      # that geo-block the US must not fail the gate. Probe candidates through ccxt
+      # (markets + real candles) and hand the first usable one to verify. Setting the
+      # FREQTRADE_DRYRUN_EXCHANGE repo variable pins the probe to one venue instead.
+      - name: Select reachable exchange
+        env:
+          PAIR: ${{ vars.FREQTRADE_DRYRUN_PAIR || 'BTC/USDT' }}
+          EXCHANGE: ${{ vars.FREQTRADE_DRYRUN_EXCHANGE }}
         run: |
-          for url in \
-            https://www.okx.com/api/v5/public/time \
-            https://api.binance.com/api/v3/time \
-            https://api.kraken.com/0/public/Time; do
-            printf '%s -> ' "$url"
-            curl -sS -m 20 -o /dev/null -w '%{http_code}\n' "$url" || echo "unreachable"
-          done
+          set -euo pipefail
+          exchange="$(bash scripts/freqtrade-pick-exchange.sh)"
+          echo "Selected exchange: $exchange"
+          echo "EXCHANGE=$exchange" >> "$GITHUB_ENV"
 
       # Gates on: startup, RUNNING state, forced entry, forced exit, a closed row in
       # sqlite and no ERROR lines. Repo variables can point CI at another exchange or
       # pair without editing this file.
       - name: Verify live loop
         env:
-          EXCHANGE: ${{ vars.FREQTRADE_DRYRUN_EXCHANGE || 'okx' }}
+          # EXCHANGE comes from the selection step above; PAIR may be overridden.
           PAIR: ${{ vars.FREQTRADE_DRYRUN_PAIR || 'BTC/USDT' }}
           TIMEFRAME: "5m"
         run: bash scripts/freqtrade-dryrun.sh verify 180
