@@ -71,21 +71,39 @@ supplies ~180 days of 1h candles. Override with
 ## Dry-run trading harness (live loop, no funds)
 
 ```bash
+bash scripts/freqtrade-dryrun.sh verify 90   # forced entry, asserts sqlite row, gates on errors
 bash scripts/freqtrade-dryrun.sh start       # background bot, detached (setsid)
-bash scripts/freqtrade-dryrun.sh status      # pid, uptime, heartbeats, signals, errors, log tail
+bash scripts/freqtrade-dryrun.sh status      # pid, uptime, heartbeats, signals, errors, trades, log tail
 bash scripts/freqtrade-dryrun.sh logs        # follow the log
 bash scripts/freqtrade-dryrun.sh stop        # graceful SIGINT, escalates to SIGTERM
 bash scripts/freqtrade-dryrun.sh run 120     # start, watch for N seconds, report, stop
 bash scripts/freqtrade-dryrun.sh reset       # stop + wipe sqlite DB and log
 ```
 
+`verify` is the CI-style gate: it resets state, runs the harness strategy
+``scripts/strategies/ForceEntryStrategy.py`` (entry signalled on the first evaluation,
+no indicator wait), polls the sqlite DB until a trade row exists, stops the bot, then
+exits 0 only if a trade was persisted and the log shows no errors. `run` also exits
+non-zero when the bot logged a ` - ERROR - ` line or a traceback during the window, and
+when the process dies early. Both commands print the captured error count.
+
+All harness orders use market order types, so dry-run fills happen immediately instead
+of waiting for a limit price to cross. Freqtrade rejects market orders unless both
+pricing blocks use `price_side: "other"`, so the generated config sets that. This is
+simulation only: `dry_run: true`, no keys, no funds.
+
+`--force-entry` is accepted by `start` and `run` too, for when the order path itself
+is the thing being exercised.
+
 This exercises the parts a backtest cannot: worker startup, live candle streaming,
 strategy evaluation in `RUNNING` state, the trade simulator and sqlite persistence.
 No keys are set and `dry_run: true`, so every fill is simulated against the
 `DRY_RUN_WALLET` (default 1,000 USDT).
 
-Observed run on 2026-12-02 (`run 45`, OKX `BTC/USDT` 5m): state `RUNNING`, five
-heartbeats at 10s intervals, 0 errors, clean SIGINT stop, no leftover process.
+Observed run on 2026-12-02: `verify 90` opened and persisted a simulated OKX
+`BTC/USDT` trade (visible in `tradesv3.dryrun.sqlite`) with 0 errors and exit code 0;
+`run 45` showed state `RUNNING`, five heartbeats at 10s intervals, 0 errors, a clean
+SIGINT stop and no leftover process.
 
 Harness details worth knowing:
 

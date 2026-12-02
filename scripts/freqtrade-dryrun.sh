@@ -1,30 +1,36 @@
 #!/usr/bin/env bash
 # Dry-run trading harness for the vendored freqtrade engine.
 #
-# Runs the real bot loop (exchange websockets/REST, candle processing, strategy,
-# order simulation, persistence) with dry_run=true against live public market data.
+# Runs the real bot loop (exchange REST/WS, candle processing, strategy, order
+# simulation, sqlite persistence) with dry_run=true against live public market data.
 # No exchange account or real funds are involved: freqtrade simulates fills against
 # its dry-run wallet.
 #
 # Usage:
-#   bash scripts/freqtrade-dryrun.sh start       # background (setsid, survives the shell)
-#   bash scripts/freqtrade-dryrun.sh status      # pid, uptime, heartbeat, log tail
-#   bash scripts/freqtrade-dryrun.sh logs        # follow the log
-#   bash scripts/freqtrade-dryrun.sh stop        # graceful SIGINT, then wait
-#   bash scripts/freqtrade-dryrun.sh reset       # stop + wipe dry-run state
-#   bash scripts/freqtrade-dryrun.sh run [secs]  # start, watch, report, stop (default 120)
+#   bash scripts/freqtrade-dryrun.sh verify [secs]  # forced entry, assert sqlite row (gate)
+#   bash scripts/freqtrade-dryrun.sh start          # background (setsid, survives the shell)
+#   bash scripts/freqtrade-dryrun.sh status         # pid, uptime, heartbeats, trades, log tail
+#   bash scripts/freqtrade-dryrun.sh logs           # follow the log
+#   bash scripts/freqtrade-dryrun.sh stop           # graceful SIGINT, then wait
+#   bash scripts/freqtrade-dryrun.sh reset          # stop + wipe dry-run state
+#   bash scripts/freqtrade-dryrun.sh run [secs]     # start, watch, report, stop
+#
+# --force-entry may be added to start/run to use the forced-entry strategy.
+#
+# Exit codes: 0 healthy; 1 startup failure, early exit, logged error or missing
+# trade (verify); 2 bad usage.
 #
 # Env overrides: EXCHANGE PAIR TIMEFRAME STAKE_AMOUNT DRY_RUN_WALLET MAX_OPEN_TRADES
-#                READY_TIMEOUT
+#                READY_TIMEOUT FORCE_ENTRY
 #
 # Prerequisites: bash scripts/fetch-freqtrade.sh --install
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FT="$ROOT/.venv-freqtrade/bin/freqtrade"
+FT_PY="$ROOT/.venv-freqtrade/bin/python"
 USERDIR="$ROOT/var/freqtrade-dryrun"
 CONFIG="$USERDIR/config_dryrun.json"
-STRATEGY="SampleStrategy"
 PIDFILE="$USERDIR/freqtrade.pid"
 LOG="$USERDIR/logs/dryrun.log"
 DB="$USERDIR/tradesv3.dryrun.sqlite"
@@ -36,15 +42,25 @@ STAKE_AMOUNT="${STAKE_AMOUNT:-100}"
 DRY_RUN_WALLET="${DRY_RUN_WALLET:-1000}"
 MAX_OPEN_TRADES="${MAX_OPEN_TRADES:-3}"
 READY_TIMEOUT="${READY_TIMEOUT:-90}"
+FORCE_ENTRY="${FORCE_ENTRY:-0}"
 
 die() { echo "error: $*" >&2; exit 1; }
+
+usage() { sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 require_engine() {
   [[ -x "$FT" ]] || die "$FT not found. Run: bash scripts/fetch-freqtrade.sh --install"
   [[ -f "$ROOT/vendor/freqtrade/pyproject.toml" ]] || die "vendor/freqtrade missing. Run scripts/fetch-freqtrade.sh"
 }
 
+strategy_name() {
+  if [[ "$FORCE_ENTRY" == "1" ]]; then echo "ForceEntryStrategy"; else echo "SampleStrategy"; fi
+}
+
 write_config() {
+  local strategy process_only
+  strategy="$(strategy_name)"
+  if [[ "$FORCE_ENTRY" == "1" ]]; then process_only="false"; else process_only="true"; fi
   mkdir -p "$USERDIR/logs" "$USERDIR/strategies"
   cat > "$CONFIG" <<JSON
 {
@@ -55,7 +71,7 @@ write_config() {
   "dry_run": true,
   "dry_run_wallet": $DRY_RUN_WALLET,
   "timeframe": "$TIMEFRAME",
-  "process_only_new_candles": true,
+  "process_only_new_candles": $process_only,
   "initial_state": "running",
   "exchange": {
     "name": "$EXCHANGE",
@@ -66,27 +82,40 @@ write_config() {
   },
   "pairlists": [{ "method": "StaticPairList" }],
   "entry_pricing": {
-    "price_side": "same",
+    "price_side": "other",
     "use_order_book": true,
     "order_book_top": 1,
     "price_last_balance": 0.0,
     "check_depth_of_market": { "enabled": false, "bids_to_ask_delta": 1 }
   },
   "exit_pricing": {
-    "price_side": "same",
+    "price_side": "other",
     "use_order_book": true,
     "order_book_top": 1,
     "price_last_balance": 0.0
   },
   "unfilledtimeout": { "entry": 10, "exit": 10, "unit": "minutes" },
+  "order_types": {
+    "entry": "market",
+    "exit": "market",
+    "stoploss": "market",
+    "stoploss_on_exchange": false,
+    "emergency_exit": "market",
+    "force_entry": "market",
+    "force_exit": "market"
+  },
   "internals": { "process_throttle_secs": 5, "heartbeat_interval": 10 },
   "dataformat_ohlcv": "feather",
   "dataformat_trades": "feather"
 }
 JSON
-  # Bundled example strategy: real indicators (TA-Lib / ft-pandas-ta) and signals.
-  cp -f "$ROOT/vendor/freqtrade/freqtrade/templates/sample_strategy.py" \
-        "$USERDIR/strategies/$STRATEGY.py"
+  if [[ "$FORCE_ENTRY" == "1" ]]; then
+    cp -f "$ROOT/scripts/strategies/ForceEntryStrategy.py" "$USERDIR/strategies/$strategy.py"
+  else
+    # Bundled example strategy: real indicators (TA-Lib / ft-pandas-ta) and signals.
+    cp -f "$ROOT/vendor/freqtrade/freqtrade/templates/sample_strategy.py" \
+          "$USERDIR/strategies/$strategy.py"
+  fi
 }
 
 running_pid() {
@@ -96,6 +125,45 @@ running_pid() {
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   echo "$pid"
+}
+
+error_count() {
+  grep -cE ' - ERROR - |Traceback' "$LOG" 2>/dev/null || true
+}
+
+db_count() {
+  [[ -f "$DB" ]] || { echo 0; return 0; }
+  local out
+  out="$(
+    "$FT_PY" - "$DB" <<'PY' 2>/dev/null || true
+import sqlite3
+import sys
+
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+try:
+    print(con.execute("SELECT COUNT(*) FROM trades").fetchone()[0])
+except sqlite3.Error:
+    print(0)
+PY
+  )"
+  echo "${out:-0}"
+}
+
+db_latest() {
+  [[ -f "$DB" ]] || { echo "none"; return 0; }
+  "$FT_PY" - "$DB" <<'PY' 2>/dev/null || echo "unreadable"
+import sqlite3
+import sys
+
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+row = con.execute(
+    "SELECT id, pair, is_open, open_rate, amount, enter_tag FROM trades ORDER BY id DESC LIMIT 1"
+).fetchone()
+print(
+    f"id={row[0]} pair={row[1]} open={bool(row[2])} "
+    f"rate={row[3]:.2f} amount={row[4]:.8f} tag={row[5]}"
+)
+PY
 }
 
 cmd_start() {
@@ -116,9 +184,9 @@ cmd_start() {
     "$FT" trade \
       --userdir "$USERDIR" \
       --config "$CONFIG" \
-      --strategy "$STRATEGY" \
+      --strategy "$(strategy_name)" \
       --db-url "sqlite:///$DB" \
-      > "$LOG" 2>&1 < /dev/null &
+      >> "$LOG" 2>&1 < /dev/null &
   set +m
 
   local i
@@ -130,7 +198,7 @@ cmd_start() {
       return 1
     fi
     if grep -q 'Bot heartbeat' "$LOG" 2>/dev/null; then
-      echo "started: pid $pid, $EXCHANGE $PAIR $TIMEFRAME, dry-run wallet $DRY_RUN_WALLET USDT"
+      echo "started: pid $pid, $(strategy_name), $EXCHANGE $PAIR $TIMEFRAME, dry-run wallet $DRY_RUN_WALLET USDT"
       echo "log: $LOG"
       return 0
     fi
@@ -144,6 +212,7 @@ cmd_status() {
   local pid
   if ! pid="$(running_pid)"; then
     echo "status: stopped"
+    echo "trades in db: $(db_count)"
     [[ -f "$LOG" ]] && { echo "--- last log lines ---"; tail -n 5 "$LOG"; }
     return 1
   fi
@@ -151,7 +220,8 @@ cmd_status() {
   echo "uptime: $(ps -o etime= -p "$pid" | tr -d ' ')"
   echo "heartbeats: $(grep -c 'Bot heartbeat' "$LOG" 2>/dev/null || true)"
   echo "trade signals: $(grep -cE 'Buy signal|Long signal|Short signal|signal found' "$LOG" 2>/dev/null || true)"
-  echo "errors: $(grep -cE ' - ERROR - |Traceback' "$LOG" 2>/dev/null || true)"
+  echo "trades in db: $(db_count)"
+  echo "errors: $(error_count)"
   echo "--- last log lines ---"
   tail -n 8 "$LOG"
 }
@@ -166,7 +236,7 @@ cmd_stop() {
   echo "stopping pid $pid (SIGINT)"
   kill -INT "$pid" 2>/dev/null || true
   local i
-  for ((i = 1; i <= 15; i++)); do
+  for ((i = 1; i <= 8; i++)); do
     kill -0 "$pid" 2>/dev/null || { rm -f "$PIDFILE"; echo "stopped"; return 0; }
     sleep 1
   done
@@ -194,24 +264,88 @@ cmd_run() {
   local i
   for ((i = 10; i <= secs; i += 10)); do
     sleep 10
-    printf '  %ss: heartbeats=%s errors=%s\n' "$i" \
+    if ! running_pid >/dev/null; then
+      echo "bot exited during the run; last log lines:" >&2
+      tail -n 20 "$LOG" >&2
+      cmd_stop >/dev/null 2>&1 || true
+      return 1
+    fi
+    printf '  %ss: heartbeats=%s trades=%s errors=%s\n' "$i" \
       "$(grep -c 'Bot heartbeat' "$LOG" 2>/dev/null || true)" \
-      "$(grep -cE ' - ERROR - |Traceback' "$LOG" 2>/dev/null || true)"
+      "$(db_count)" \
+      "$(error_count)"
   done
   if ((secs % 10 != 0)); then sleep $((secs % 10)); fi
+
+  local errors
+  errors="$(error_count)"
   cmd_status || true
   cmd_stop
+
+  if ((errors > 0)); then
+    echo "FAIL: $errors error line(s) in $LOG" >&2
+    grep -E ' - ERROR - |Traceback' "$LOG" | tail -n 5 >&2
+    return 1
+  fi
+  echo "PASS: loop healthy, 0 errors"
+  return 0
 }
 
-case "${1:-}" in
+cmd_verify() {
+  local secs="${1:-90}"
+  FORCE_ENTRY=1
+  cmd_reset >/dev/null
+  cmd_start
+  local trades=0 deadline=$((SECONDS + secs))
+  while ((SECONDS < deadline)); do
+    sleep 5
+    trades="$(db_count)"
+    ((trades > 0)) && break
+    if ! running_pid >/dev/null; then
+      echo "bot exited while waiting for a trade; last log lines:" >&2
+      tail -n 20 "$LOG" >&2
+      cmd_stop >/dev/null 2>&1 || true
+      return 1
+    fi
+  done
+
+  local errors detail
+  errors="$(error_count)"
+  detail="$(db_latest)"
+  cmd_status || true
+  cmd_stop
+
+  if ((trades == 0)); then
+    echo "FAIL: no trade persisted within ${secs}s (strategy=ForceEntryStrategy)" >&2
+    return 1
+  fi
+  if ((errors > 0)); then
+    echo "FAIL: $errors error line(s) in $LOG" >&2
+    grep -E ' - ERROR - |Traceback' "$LOG" | tail -n 5 >&2
+    return 1
+  fi
+  echo "PASS: $trades simulated trade(s) persisted in sqlite -> $detail"
+  return 0
+}
+
+COMMAND=""
+SECONDS_ARG=""
+for arg in "$@"; do
+  case "$arg" in
+    --force-entry) FORCE_ENTRY=1 ;;
+    start | status | logs | stop | reset | run | verify) COMMAND="$arg" ;;
+    '' | *[!0-9]*) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
+    *) SECONDS_ARG="$arg" ;;
+  esac
+done
+
+case "$COMMAND" in
   start) cmd_start ;;
   status) cmd_status ;;
   logs) tail -f "$LOG" ;;
   stop) cmd_stop ;;
   reset) cmd_reset ;;
-  run) cmd_run "${2:-120}" ;;
-  *)
-    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
-    exit 2
-    ;;
+  run) cmd_run "${SECONDS_ARG:-120}" ;;
+  verify) cmd_verify "${SECONDS_ARG:-90}" ;;
+  *) usage; exit 2 ;;
 esac
