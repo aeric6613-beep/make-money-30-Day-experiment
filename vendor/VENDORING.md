@@ -135,7 +135,7 @@ touch the harness, the pin, or the vendoring docs (plus manual dispatch):
 1. `scripts/fetch-freqtrade.sh --install` on Python 3.12 (pip downloads cached, venv
    rebuilt every run so a stale editable install cannot mask a bad checkout)
 2. `scripts/freqtrade-dryrun.sh verify-any 120` walks the candidate list in order
-   (`CANDIDATES`, default `okx kraken bybit gateio kucoin`). Each candidate is first
+   (`CANDIDATES`, default `okx kraken bybit gateio kucoin coinbase`). Each candidate is first
    probed through the engine's own ccxt (load markets, fetch five real candles for the
    pair) and then put through the full verify gate, so a venue is only accepted if
    freqtrade itself can run the loop there
@@ -160,6 +160,10 @@ Fallback paths verified end to end on 2026-12-02:
   (`fallthrough: okx failed verify`), Kraken then passed and `verify-any` exited 0.
   Injecting errors into both candidates produced exit 1 with
   `(okx: verify kraken: verify)`, so the gate only goes green when a real loop runs.
+- Coinbase sits last in the candidate order because freqtrade does not officially
+  list it as supported, but it does pass the full gate here (entry 59,321.63, exit
+  59,294.51, closed row in sqlite, 0 errors) and was reached as the fallback with
+  `CANDIDATES="binance coinbase"` after Binance was skipped (HTTP 451).
 
 ## Updating
 

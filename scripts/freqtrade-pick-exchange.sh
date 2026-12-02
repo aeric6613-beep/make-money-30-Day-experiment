@@ -18,7 +18,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FT_PY="$ROOT/.venv-freqtrade/bin/python"
 PAIR="${PAIR:-BTC/USDT}"
-CANDIDATES="${CANDIDATES:-okx kraken bybit gateio kucoin}"
+CANDIDATES="${CANDIDATES:-okx kraken bybit gateio kucoin coinbase}"
 
 # An explicit EXCHANGE pins the probe to one venue (used by the repo variable).
 if [[ -n "${EXCHANGE:-}" ]]; then

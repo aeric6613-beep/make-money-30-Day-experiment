@@ -356,7 +356,7 @@ cmd_verify() {
 # verify failures both fall through. Red only when every candidate fails.
 cmd_verify_any() {
   local secs="${1:-120}"
-  local candidates="${CANDIDATES:-okx kraken bybit gateio kucoin}"
+  local candidates="${CANDIDATES:-okx kraken bybit gateio kucoin coinbase}"
   if [[ -n "$EXCHANGE_ENV" && -z "${CANDIDATES:-}" ]]; then
     candidates="$EXCHANGE_ENV"
   fi
