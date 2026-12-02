@@ -54,29 +54,18 @@ jobs:
       - name: Materialise vendored engine and venv
         run: bash scripts/fetch-freqtrade.sh --install
 
-      # Public market data is required and GitHub runners are US-hosted, so venues
-      # that geo-block the US must not fail the gate. Probe candidates through ccxt
-      # (markets + real candles) and hand the first usable one to verify. Setting the
-      # FREQTRADE_DRYRUN_EXCHANGE repo variable pins the probe to one venue instead.
-      - name: Select reachable exchange
-        env:
-          PAIR: ${{ vars.FREQTRADE_DRYRUN_PAIR || 'BTC/USDT' }}
-          EXCHANGE: ${{ vars.FREQTRADE_DRYRUN_EXCHANGE }}
-        run: |
-          set -euo pipefail
-          exchange="$(bash scripts/freqtrade-pick-exchange.sh)"
-          echo "Selected exchange: $exchange"
-          echo "EXCHANGE=$exchange" >> "$GITHUB_ENV"
-
       # Gates on: startup, RUNNING state, forced entry, forced exit, a closed row in
-      # sqlite and no ERROR lines. Repo variables can point CI at another exchange or
-      # pair without editing this file.
-      - name: Verify live loop
+      # sqlite and no ERROR lines. Each candidate is probed through the engine's ccxt
+      # and then put through that full gate; probe failures (US geo-blocks) and verify
+      # failures (freqtrade-level rejection, transient outage) fall through to the next
+      # venue, and the job only goes red when every candidate fails.
+      - name: Verify live loop (auto exchange fallback)
         env:
-          # EXCHANGE comes from the selection step above; PAIR may be overridden.
           PAIR: ${{ vars.FREQTRADE_DRYRUN_PAIR || 'BTC/USDT' }}
+          # Empty by default; setting it pins CI to one venue and disables fallback.
+          EXCHANGE: ${{ vars.FREQTRADE_DRYRUN_EXCHANGE }}
           TIMEFRAME: "5m"
-        run: bash scripts/freqtrade-dryrun.sh verify 180
+        run: bash scripts/freqtrade-dryrun.sh verify-any 120
 
       - name: Upload harness log
         if: always()

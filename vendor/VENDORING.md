@@ -134,27 +134,32 @@ touch the harness, the pin, or the vendoring docs (plus manual dispatch):
 
 1. `scripts/fetch-freqtrade.sh --install` on Python 3.12 (pip downloads cached, venv
    rebuilt every run so a stale editable install cannot mask a bad checkout)
-2. `scripts/freqtrade-pick-exchange.sh` selects a venue automatically: it probes
-   candidates through the engine's own ccxt (load markets, fetch five real candles
-   for the pair) and prints the first success from `okx kraken bybit gateio kucoin`,
-   logging why each earlier candidate failed
-3. `scripts/freqtrade-dryrun.sh verify 180` on that exchange, which fails the job on
-   startup errors, early exit, a logged ` - ERROR - ` line, or no closed trade in
-   sqlite
+2. `scripts/freqtrade-dryrun.sh verify-any 120` walks the candidate list in order
+   (`CANDIDATES`, default `okx kraken bybit gateio kucoin`). Each candidate is first
+   probed through the engine's own ccxt (load markets, fetch five real candles for the
+   pair) and then put through the full verify gate, so a venue is only accepted if
+   freqtrade itself can run the loop there
+3. probe failures (US geo-block) and verify failures (freqtrade-level rejection,
+   transient outage) both fall through to the next candidate; the job goes red only
+   when every candidate fails, and the failure names the stage for each one
 4. uploads `var/freqtrade-dryrun/logs/dryrun.log` as an artifact, always
 
 GitHub runners are US-hosted and venues geo-block US IPs (Binance answers 451 from
 this host), so CI must not hardcode one exchange. The repo variable
 `FREQTRADE_DRYRUN_PAIR` (default `BTC/USDT`) changes the pair. Setting
-`FREQTRADE_DRYRUN_EXCHANGE` pins the probe to a single venue and fails the job if it
-is unusable — useful when deliberately testing one exchange, unnecessary otherwise.
+`FREQTRADE_DRYRUN_EXCHANGE` pins CI to a single venue and deliberately disables
+fall-through, for when a specific exchange is what is being tested.
 
-Fallback path verified end to end on 2026-12-02 with
-`CANDIDATES="binance kraken"`: the probe rejected Binance (`ExchangeNotAvailable`,
-HTTP 451), selected Kraken, and `verify` completed on it — one simulated trade entered
-at 59,340.60 and closed at 59,339.60, stored with `exchange=kraken`,
-`exit_reason=forced_exit`, 0 errors, exit code 0. So the alternate venue works through
-freqtrade itself, not just ccxt.
+Fallback paths verified end to end on 2026-12-02:
+
+- `CANDIDATES="binance kraken"`: the probe rejected Binance (`ExchangeNotAvailable`,
+  HTTP 451) and Kraken passed the full gate — one simulated trade entered at 59,340.60
+  and closed at 59,339.60, stored with `exchange=kraken`, `exit_reason=forced_exit`,
+  0 errors, exit code 0. The alternate venue works through freqtrade, not just ccxt.
+- verify-level fall-through: an injected ` - ERROR - ` line failed OKX's verify
+  (`fallthrough: okx failed verify`), Kraken then passed and `verify-any` exited 0.
+  Injecting errors into both candidates produced exit 1 with
+  `(okx: verify kraken: verify)`, so the gate only goes green when a real loop runs.
 
 ## Updating
 

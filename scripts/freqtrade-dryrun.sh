@@ -8,6 +8,7 @@
 #
 # Usage:
 #   bash scripts/freqtrade-dryrun.sh verify [secs]  # forced entry, assert sqlite row (gate)
+#   bash scripts/freqtrade-dryrun.sh verify-any [secs]  # verify, falling through candidates
 #   bash scripts/freqtrade-dryrun.sh start          # background (setsid, survives the shell)
 #   bash scripts/freqtrade-dryrun.sh status         # pid, uptime, heartbeats, trades, log tail
 #   bash scripts/freqtrade-dryrun.sh logs           # follow the log
@@ -21,7 +22,7 @@
 # trade (verify); 2 bad usage.
 #
 # Env overrides: EXCHANGE PAIR TIMEFRAME STAKE_AMOUNT DRY_RUN_WALLET MAX_OPEN_TRADES
-#                READY_TIMEOUT FORCE_ENTRY
+#                READY_TIMEOUT FORCE_ENTRY CANDIDATES
 #
 # Prerequisites: bash scripts/fetch-freqtrade.sh --install
 set -euo pipefail
@@ -35,6 +36,7 @@ PIDFILE="$USERDIR/freqtrade.pid"
 LOG="$USERDIR/logs/dryrun.log"
 DB="$USERDIR/tradesv3.dryrun.sqlite"
 
+EXCHANGE_ENV="${EXCHANGE:-}"
 EXCHANGE="${EXCHANGE:-okx}"
 PAIR="${PAIR:-BTC/USDT}"
 TIMEFRAME="${TIMEFRAME:-5m}"
@@ -46,7 +48,7 @@ FORCE_ENTRY="${FORCE_ENTRY:-0}"
 
 die() { echo "error: $*" >&2; exit 1; }
 
-usage() { sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo pipefail/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
 
 require_engine() {
   [[ -x "$FT" ]] || die "$FT not found. Run: bash scripts/fetch-freqtrade.sh --install"
@@ -348,12 +350,46 @@ cmd_verify() {
   return 0
 }
 
+# CI gate: try each candidate until the real verify gate passes on one of them.
+# A venue can survive the ccxt probe and still be rejected by freqtrade (unsupported
+# exchange, pair restrictions) or hit a transient outage, so probe failures and
+# verify failures both fall through. Red only when every candidate fails.
+cmd_verify_any() {
+  local secs="${1:-120}"
+  local candidates="${CANDIDATES:-okx kraken bybit gateio kucoin}"
+  if [[ -n "$EXCHANGE_ENV" && -z "${CANDIDATES:-}" ]]; then
+    candidates="$EXCHANGE_ENV"
+  fi
+
+  local exchange
+  local failed=()
+  for exchange in $candidates; do
+    echo "=== verify-any: $exchange ==="
+    # Cheap gate first, same ccxt the engine uses: skips geo-blocked venues in
+    # seconds instead of burning a full verify timeout on a dead endpoint.
+    if ! PAIR="$PAIR" EXCHANGE="$exchange" bash "$ROOT/scripts/freqtrade-pick-exchange.sh" > /dev/null; then
+      echo "skip $exchange: unreachable from this host (probe failed)" >&2
+      failed+=("$exchange: probe")
+      continue
+    fi
+    if ( EXCHANGE="$exchange"; cmd_verify "$secs" ); then
+      echo "PASS: live loop verified on $exchange"
+      return 0
+    fi
+    echo "fallthrough: $exchange failed verify, trying next candidate" >&2
+    failed+=("$exchange: verify")
+  done
+
+  echo "FAIL: live loop did not verify on any candidate (${failed[*]:-no candidates})" >&2
+  return 1
+}
+
 COMMAND=""
 SECONDS_ARG=""
 for arg in "$@"; do
   case "$arg" in
     --force-entry) FORCE_ENTRY=1 ;;
-    start | status | logs | stop | reset | run | verify) COMMAND="$arg" ;;
+    start | status | logs | stop | reset | run | verify | verify-any) COMMAND="$arg" ;;
     '' | *[!0-9]*) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
     *) SECONDS_ARG="$arg" ;;
   esac
@@ -367,5 +403,6 @@ case "$COMMAND" in
   reset) cmd_reset ;;
   run) cmd_run "${SECONDS_ARG:-120}" ;;
   verify) cmd_verify "${SECONDS_ARG:-90}" ;;
+  verify-any) cmd_verify_any "${SECONDS_ARG:-120}" ;;
   *) usage; exit 2 ;;
 esac
