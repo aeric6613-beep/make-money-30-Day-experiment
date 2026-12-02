@@ -149,6 +149,13 @@ this host), so CI must not hardcode one exchange. The repo variable
 `FREQTRADE_DRYRUN_EXCHANGE` pins the probe to a single venue and fails the job if it
 is unusable — useful when deliberately testing one exchange, unnecessary otherwise.
 
+Fallback path verified end to end on 2026-12-02 with
+`CANDIDATES="binance kraken"`: the probe rejected Binance (`ExchangeNotAvailable`,
+HTTP 451), selected Kraken, and `verify` completed on it — one simulated trade entered
+at 59,340.60 and closed at 59,339.60, stored with `exchange=kraken`,
+`exit_reason=forced_exit`, 0 errors, exit code 0. So the alternate venue works through
+freqtrade itself, not just ccxt.
+
 ## Updating
 
 ```bash
