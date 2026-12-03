@@ -228,6 +228,16 @@ budget_slice() {
   return 0
 }
 
+# Exit code for a verify-any walk that verified nothing: 3 when the gate never ran at
+# all because every candidate was rejected by the ccxt probe (environment, not a
+# regression), otherwise 1. Pure, so self-test can pin the split with no network and
+# no engine: the CI geo-block tolerance must not widen to cover a real failure.
+unverified_status() {
+  local attempted="$1" unspent="$2"
+  if ((attempted == 0 && unspent == 0)); then return 3; fi
+  return 1
+}
+
 # verify-any runs every candidate through the same live log, and cmd_reset truncates
 # it, so without archiving only the last venue's log would reach the CI artifact.
 archive_attempt() {
@@ -480,19 +490,18 @@ cmd_verify_any() {
     failed+=("$exchange: verify")
   done
 
-  # Nothing reached the gate: every venue was rejected by the ccxt probe. That is an
-  # environment limit (US geo-block, venue outage), not a regression in the harness or
-  # the engine, so it gets its own exit code and CI can keep it non-blocking while a
-  # verify failure stays red.
-  if ((attempted == 0 && ${#unspent[@]} == 0)); then
-    echo "SKIP: the verify gate never ran; every candidate was rejected by the ccxt probe (${failed[*]:-})" >&2
-    return 3
-  fi
-
+  local status=0
+  unverified_status "$attempted" "${#unspent[@]}" || status=$?
   local summary="${failed[*]:-}"
   [[ -n "$summary" ]] || summary="no candidate attempted"
   if ((${#unspent[@]})); then
     summary+=" | not reached in ${budget}s budget: ${unspent[*]}"
+  fi
+  if ((status == 3)); then
+    # Environment limit (US geo-block, venue outage), not a regression in the harness
+    # or the engine: CI keeps this one non-blocking while a verify failure stays red.
+    echo "SKIP: the verify gate never ran; every candidate was rejected by the ccxt probe ($summary)" >&2
+    return 3
   fi
   echo "FAIL: live loop did not verify on any candidate ($summary)" >&2
   return 1
@@ -576,7 +585,31 @@ cmd_self_test() {
     return 1
   fi
 
-  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade and an exhausted budget fail)"
+  # 6. probe-only rejections exit 3 (CI tolerates them as a geo-block) while anything
+  # that actually reached the gate, or was cut off by our own budget, exits 1 — so the
+  # tolerance cannot silently widen into a rubber stamp for real failures.
+  rc=0; unverified_status 0 0 || rc=$?
+  if ((rc != 3)); then
+    echo "FAIL: self-test probe-only walk exited $rc, expected 3" >&2
+    return 1
+  fi
+  rc=0; unverified_status 1 0 || rc=$?
+  if ((rc != 1)); then
+    echo "FAIL: self-test verify failure exited $rc, expected 1 (must not be tolerated as a geo-block)" >&2
+    return 1
+  fi
+  rc=0; unverified_status 0 1 || rc=$?
+  if ((rc != 1)); then
+    echo "FAIL: self-test budget-truncated walk exited $rc, expected 1 (our own limit, not the venue's)" >&2
+    return 1
+  fi
+  rc=0; unverified_status 1 2 || rc=$?
+  if ((rc != 1)); then
+    echo "FAIL: self-test mixed failure/budget walk exited $rc, expected 1" >&2
+    return 1
+  fi
+
+  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget and verify-vs-probe exits fail)"
   return 0
 }
 

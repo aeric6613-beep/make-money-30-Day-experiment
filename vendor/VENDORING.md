@@ -153,6 +153,11 @@ Harness details worth knowing:
   injected ` - ERROR - ` or `Traceback` must fail and quote that line, and a missing
   closed trade must fail. It needs no engine, network or exchange, and CI runs it
   before the install so a broken matcher fails in seconds instead of after 15 minutes.
+  It also pins the two things CI's tolerance is built on, both pure and network-free:
+  `budget_slice` (cap, clamp to the time left, refuse an attempt it cannot fit) and
+  `unverified_status` (probe-only rejections are 3; a walk that reached the gate and
+  failed, or was cut off by our own budget, is 1). That keeps the OKX job's geo-block
+  tolerance from quietly widening into a pass for a genuine primary-venue failure.
 
 ## CI
 
