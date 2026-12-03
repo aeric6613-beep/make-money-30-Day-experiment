@@ -231,6 +231,72 @@ Harness details worth knowing:
   row-identity assertions are pinned the same way: a matching row passes, while a wrong
   pair, a wrong venue, a zero amount and a zero/implausible close price each fail.
 
+## Live mode (real funds, gated)
+
+`bash scripts/freqtrade-dryrun.sh live` runs the same engine with `dry_run: false`: real
+orders, real funds. It is scaffolding, not a recommendation — nothing about the harness
+strategies, the risk settings or this repo's supervision makes live trading safe, and it
+is refused unless it is asked for explicitly:
+
+```bash
+export FREQTRADE__EXCHANGE__KEY=...      # environment only, never a file
+export FREQTRADE__EXCHANGE__SECRET=...
+export LIVE_STRATEGY=MyLiveStrategy      # must exist in var/freqtrade-live/strategies/
+export LIVE_MAX_EXPOSURE=100             # USDT: stake_amount x max_open_trades
+CONFIRM_LIVE=1 bash scripts/freqtrade-dryrun.sh live
+bash scripts/freqtrade-dryrun.sh live-status
+bash scripts/freqtrade-dryrun.sh live-stop
+```
+
+- Separate state: `var/freqtrade-live/` (gitignored) holds `config_live.json`,
+  `logs/live.log`, `freqtrade-live.pid` and `tradesv3.live.sqlite` — a different
+  userdir, log, pidfile and DB from the dry-run harness. `reset` deletes only the
+  dry-run DB, so it cannot erase a real trade; no dry-run gate can read or truncate the
+  live log. The live log is appended to rather than truncated, because a restart must
+  not destroy the record of orders that actually executed.
+- Keys come from the environment only. The engine merges `FREQTRADE__*` variables over
+  the loaded config and validates afterwards (`Configuration.load_config`), so
+  `FREQTRADE__EXCHANGE__KEY` / `__SECRET` (plus `__PASSWORD` on venues that need an API
+  passphrase) are enough and `freqtrade` never needs a key in the file. The generated
+  live config carries `"key": ""` and `"secret": ""`; the guard refuses to start when
+  either variable is empty, and it holds only presence flags, so no key value is ever
+  printed or passed around.
+- Three refusals before anything starts, all in `live_guard`: `CONFIRM_LIVE=1` must be
+  set; both credential variables must be non-empty; `LIVE_STRATEGY` must be set, must
+  not be one of the harness fixtures (`ForceEntryStrategy`, `RoiExitStrategy`,
+  `StopLossExitStrategy`, `SampleStrategy` — they enter and exit continuously or wait
+  for a fixed clock), and its `.py` must already exist in the live userdir. The harness
+  never copies a fixture into live.
+- Hard exposure cap, checked after `live_guard`: `stake_amount x max_open_trades` must
+  not exceed `LIVE_MAX_EXPOSURE` (USDT, default 100), so the dry-run defaults
+  (100 x 3 = 300) refuse to start live until the operator picks a size. The refusal
+  names the product and the cap. `exposure_verdict` is pure and self-tested: exactly at
+  the cap passes, a cent over fails, and a non-numeric stake or a negative/unlimited
+  `MAX_OPEN_TRADES` is rejected instead of multiplied.
+- One implementation, not two: `write_config` emits both configs, switched by
+  `HARNESS_MODE`, which `set_live_paths` sets in the same call that retargets the paths,
+  and `launch_bot` + `wait_for_ready` start both bots. The only branches are the fields
+  real funds require, so the dry-run gates exercise the same order types, pricing,
+  startup and readiness path the live bot uses. The dry config is byte-identical to what
+  the gates wrote before live mode existed.
+- Config differences from dry-run beyond `dry_run: false`: no `dry_run_wallet`, and
+  `stoploss_on_exchange: true`, so the stop is an exchange-side order instead of a
+  process that has to stay up. Market order types, the `other` pricing side and the 10s
+  heartbeat are shared with the dry-run config.
+- `live-status` and `live-stop` read the live pidfile, so they cannot signal the dry-run
+  bot (`status`/`stop` cannot signal the live one either). Readiness ignores log lines
+  from earlier launches, since the live log is appended, not truncated.
+- `self-test` pins the live guard with no engine and no keys: no confirmation, missing
+  key/secret, no strategy, a harness fixture and a missing strategy file are each
+  refused, a complete start passes, the live paths differ from the dry-run paths, and
+  the config it writes has `dry_run: false`, no dry-run wallet, an exchange-side stop
+  and no credential in it (injected fake values must not appear). It also pins the
+  exposure cap's boundary arithmetic and its refusals, so the cap cannot quietly become
+  advisory.
+- Still not covered by any gate, and outside this scaffold: a real order path,
+  reconciliation against the exchange, alerting, and a kill switch beyond `live-stop`.
+  No CI job runs live mode.
+
 ## CI
 
 `.github/workflows/dryrun-verify.yml` runs the gate on pull requests and pushes that

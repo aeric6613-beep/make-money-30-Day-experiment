@@ -20,6 +20,10 @@
 #   bash scripts/freqtrade-dryrun.sh reset          # stop + wipe dry-run state
 #   bash scripts/freqtrade-dryrun.sh run [secs]     # start, watch, report, stop
 #
+#   bash scripts/freqtrade-dryrun.sh live         # LIVE (real funds); needs CONFIRM_LIVE=1
+#   bash scripts/freqtrade-dryrun.sh live-status  # live mode: pid, heartbeats, trades, log tail
+#   bash scripts/freqtrade-dryrun.sh live-stop    # graceful SIGINT for the live bot
+#
 # `verify` closes the trade with an exit signal; `verify-exit` (and verify-any, after
 # its forced gate passes) closes it through freqtrade's own ROI rule instead, so a
 # broken normal exit cannot hide behind the forced-exit path.
@@ -31,12 +35,22 @@
 #
 # --force-entry may be added to start/run to use the forced-entry strategy.
 #
+# `live` is the opposite of everything above and shares no state with it: its own
+# userdir (var/freqtrade-live), config, log, pidfile and sqlite DB, so no dry-run gate
+# can read it and `reset` cannot delete a real trade. It starts only with CONFIRM_LIVE=1,
+# with exchange credentials in FREQTRADE__EXCHANGE__KEY / FREQTRADE__EXCHANGE__SECRET
+# (never in a file) and with LIVE_STRATEGY naming a strategy placed in the live userdir.
+# The harness fixtures are refused there: they enter and exit continuously. It also
+# refuses to start when stake_amount * max_open_trades exceeds LIVE_MAX_EXPOSURE (USDT,
+# default 100), so the size of the bet is chosen on purpose instead of inherited.
+#
 # Exit codes: 0 healthy; 1 startup failure, early exit, logged error or missing
 # trade (verify); 2 bad usage; 3 verify-any where every candidate was rejected by
 # the ccxt probe, so the gate never ran (geo-block or outage, not a regression).
 #
 # Env overrides: EXCHANGE PAIR TIMEFRAME STAKE_AMOUNT DRY_RUN_WALLET MAX_OPEN_TRADES
 #                READY_TIMEOUT FORCE_ENTRY CANDIDATES VERIFY_ANY_BUDGET
+#                CONFIRM_LIVE LIVE_STRATEGY LIVE_USERDIR LIVE_MAX_EXPOSURE (live only)
 #
 # Prerequisites: bash scripts/fetch-freqtrade.sh --install
 set -euo pipefail
@@ -51,6 +65,20 @@ LOG="$USERDIR/logs/dryrun.log"
 DB="$USERDIR/tradesv3.dryrun.sqlite"
 ATTEMPTS="$USERDIR/logs/attempts"
 RESULTS="$ATTEMPTS/results.tsv"
+
+# Live mode: real funds, and deliberately a completely separate state tree. Nothing in
+# the dry-run or backtest paths reads these, and set_live_paths is only called from the
+# live subcommands.
+LIVE_USERDIR="${LIVE_USERDIR:-$ROOT/var/freqtrade-live}"
+LIVE_STRATEGY="${LIVE_STRATEGY:-}"
+# Hard ceiling on the capital the live bot may commit at once: stake_amount times
+# max_open_trades. Deliberately below the dry-run defaults (100 x 3 = 300 USDT), so
+# going live at size is an explicit decision rather than an inherited default.
+LIVE_MAX_EXPOSURE="${LIVE_MAX_EXPOSURE:-100}"
+# Harness fixtures. ForceEntry/RoiExit exist to force an exit inside a 90s gate window,
+# StopLossExit sits still until a stop is hit and SampleStrategy is a code example, so
+# none of them may ever be started with real funds.
+HARNESS_STRATEGIES="ForceEntryStrategy RoiExitStrategy StopLossExitStrategy SampleStrategy"
 
 # Offline stop-loss gate: a backtest over committed candles, no live data and no bot
 # loop. Kept in its own scratch dir so it can never touch the live harness state.
@@ -86,6 +114,10 @@ VERIFY_ANY_BUDGET="${VERIFY_ANY_BUDGET:-720}"
 # just reports a misleading entry/exit failure.
 MIN_VERIFY_SLICE="${MIN_VERIFY_SLICE:-30}"
 STOP_ON_EXIT=0
+# Which config write_config emits. "dry" for every command except the live subcommands,
+# where set_live_paths flips it in the same call that retargets the paths, so the config
+# can never disagree with the state tree about whether real funds are at stake.
+HARNESS_MODE=dry
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -112,23 +144,39 @@ expected_exit() {
   if [[ "$EXIT_MODE" == "roi" ]]; then echo "roi"; else echo "forced_exit"; fi
 }
 
+# One writer for both modes. The dry gates and the live bot differ only in the fields
+# real funds require: dry_run/dry_run_wallet, the named strategy, and whether the stop is
+# an exchange-side order. Sharing everything else means the gates exercise the order
+# types, pricing and timeframe the live bot will actually run with.
 write_config() {
-  local strategy process_only
-  strategy="$(strategy_name)"
-  if [[ "$FORCE_ENTRY" == "1" || "$EXIT_MODE" == "roi" ]]; then
-    process_only="false"
-  else
+  local strategy process_only stoploss_on_exchange bot_name mode_lines
+  if [[ "$HARNESS_MODE" == "live" ]]; then
+    strategy="$LIVE_STRATEGY"
     process_only="true"
+    stoploss_on_exchange="true"
+    bot_name="freqtrade-live-harness"
+    mode_lines="  \"dry_run\": false,
+  \"strategy\": \"$strategy\","
+  else
+    strategy="$(strategy_name)"
+    if [[ "$FORCE_ENTRY" == "1" || "$EXIT_MODE" == "roi" ]]; then
+      process_only="false"
+    else
+      process_only="true"
+    fi
+    stoploss_on_exchange="false"
+    bot_name="freqtrade-dryrun-harness"
+    mode_lines="  \"dry_run\": true,
+  \"dry_run_wallet\": $DRY_RUN_WALLET,"
   fi
   mkdir -p "$USERDIR/logs" "$USERDIR/strategies"
   cat > "$CONFIG" <<JSON
 {
-  "bot_name": "freqtrade-dryrun-harness",
+  "bot_name": "$bot_name",
   "max_open_trades": $MAX_OPEN_TRADES,
   "stake_currency": "USDT",
   "stake_amount": $STAKE_AMOUNT,
-  "dry_run": true,
-  "dry_run_wallet": $DRY_RUN_WALLET,
+$mode_lines
   "timeframe": "$TIMEFRAME",
   "process_only_new_candles": $process_only,
   "initial_state": "running",
@@ -158,7 +206,7 @@ write_config() {
     "entry": "market",
     "exit": "market",
     "stoploss": "market",
-    "stoploss_on_exchange": false,
+    "stoploss_on_exchange": $stoploss_on_exchange,
     "emergency_exit": "market",
     "force_entry": "market",
     "force_exit": "market"
@@ -168,6 +216,11 @@ write_config() {
   "dataformat_trades": "feather"
 }
 JSON
+  # Only the dry gates stage a strategy: they copy a fixture in, while live requires the
+  # operator to have placed a real strategy in the userdir already (live_guard).
+  if [[ "$HARNESS_MODE" == "live" ]]; then
+    return 0
+  fi
   if [[ "$EXIT_MODE" == "roi" ]]; then
     cp -f "$ROOT/scripts/strategies/RoiExitStrategy.py" "$USERDIR/strategies/$strategy.py"
   elif [[ "$FORCE_ENTRY" == "1" ]]; then
@@ -177,6 +230,83 @@ JSON
     cp -f "$ROOT/vendor/freqtrade/freqtrade/templates/sample_strategy.py" \
           "$USERDIR/strategies/$strategy.py"
   fi
+}
+
+# Point the path globals at the live state. Everything the live bot writes lives under
+# $LIVE_USERDIR, so the dry-run gates cannot read, truncate or delete it: `reset` and
+# every `verify*` command still address var/freqtrade-dryrun only.
+set_live_paths() {
+  HARNESS_MODE="live"
+  USERDIR="$LIVE_USERDIR"
+  CONFIG="$USERDIR/config_live.json"
+  PIDFILE="$USERDIR/freqtrade-live.pid"
+  LOG="$USERDIR/logs/live.log"
+  DB="$USERDIR/tradesv3.live.sqlite"
+}
+
+# The live-start guard. Pure, and it takes only presence flags rather than credential
+# values, so self-test can pin every refusal without an engine, an exchange, real keys
+# or a secret ever being passed around. `key_set`/`secret_set`/`strategy_file` are 1/0.
+live_guard() {
+  local confirm="$1" key_set="$2" secret_set="$3" strategy="$4" strategy_file="$5"
+  local harness
+  if [[ "$confirm" != "1" ]]; then
+    echo "refusing to start live: set CONFIRM_LIVE=1 to place real orders" >&2
+    return 1
+  fi
+  if [[ "$key_set" != "1" || "$secret_set" != "1" ]]; then
+    echo "refusing to start live: FREQTRADE__EXCHANGE__KEY and FREQTRADE__EXCHANGE__SECRET" \
+      "must both be set in the environment (the harness never writes keys to a file)" >&2
+    return 1
+  fi
+  if [[ -z "$strategy" ]]; then
+    echo "refusing to start live: set LIVE_STRATEGY to the strategy the live bot must run" >&2
+    return 1
+  fi
+  for harness in $HARNESS_STRATEGIES; do
+    if [[ "$strategy" == "$harness" ]]; then
+      echo "refusing to start live: '$strategy' is a harness fixture (it enters and exits" \
+        "continuously, or waits for a fixed clock), not a live strategy" >&2
+      return 1
+    fi
+  done
+  if [[ "$strategy_file" != "1" ]]; then
+    echo "refusing to start live: strategies/$strategy.py not found in $LIVE_USERDIR;" \
+      "place the live strategy there first (the harness never copies a fixture into live)" >&2
+    return 1
+  fi
+  return 0
+}
+
+
+# Exposure verdict: the most the bot can commit at once is stake_amount times
+# max_open_trades, so that product is capped before any real funds are involved. A cap
+# that only exists in a doc is not a cap, so live refuses to start above it. Pure, so
+# self-test pins the arithmetic and the boundary without an engine or an exchange.
+exposure_verdict() {
+  local stake="$1" max_open="$2" cap="$3" exposure
+  if ! [[ "$stake" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "refusing to start live: STAKE_AMOUNT must be a number of USDT (got '$stake')" >&2
+    return 1
+  fi
+  if ! [[ "$max_open" =~ ^[0-9]+$ ]]; then
+    echo "refusing to start live: MAX_OPEN_TRADES must be a whole number of trades" \
+      "(got '$max_open'); unlimited or negative open trades cannot be capped" >&2
+    return 1
+  fi
+  if ! [[ "$cap" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "refusing to start live: LIVE_MAX_EXPOSURE must be a number of USDT (got '$cap')" >&2
+    return 1
+  fi
+  exposure="$(awk -v s="$stake" -v m="$max_open" 'BEGIN { printf "%.2f", s * m }')"
+  if ! awk -v e="$exposure" -v c="$cap" 'BEGIN { exit !(e <= c) }'; then
+    echo "refusing to start live: stake $stake x max_open_trades $max_open = $exposure USDT," \
+      "above the LIVE_MAX_EXPOSURE cap of $cap USDT" >&2
+    echo "  lower STAKE_AMOUNT or MAX_OPEN_TRADES, or raise LIVE_MAX_EXPOSURE deliberately" >&2
+    return 1
+  fi
+  echo "exposure: $exposure USDT max (stake $stake x max_open_trades $max_open), cap $cap USDT"
+  return 0
 }
 
 running_pid() {
@@ -451,15 +581,10 @@ begin_stop_guard() {
   trap 'echo "interrupted; stopping the bot" >&2; cmd_stop >/dev/null 2>&1 || true; STOP_ON_EXIT=0; exit 130' INT TERM
 }
 
-cmd_start() {
-  require_engine
-  local pid
-  if pid="$(running_pid)"; then
-    echo "already running (pid $pid)"
-    return 0
-  fi
-  write_config
-  : > "$LOG"
+# Launch the bot detached, streaming into $LOG, and let it write its own pidfile. Shared
+# by both modes: they differ only in the userdir/config/strategy their callers set up.
+launch_bot() {
+  local strategy="$1"
   # set -m: a background job in a non-interactive shell otherwise inherits SIGINT
   # set to SIG_IGN, which Python preserves, making the bot ignore Ctrl-C/stop.
   # setsid detaches the bot from this shell's process group; the child writes its
@@ -471,12 +596,19 @@ cmd_start() {
     "$FT" trade \
       --userdir "$USERDIR" \
       --config "$CONFIG" \
-      --strategy "$(strategy_name)" \
+      --strategy "$strategy" \
+      --strategy-path "$USERDIR/strategies" \
       --db-url "sqlite:///$DB" \
       >> "$LOG" 2>&1 < /dev/null &
   set +m
+}
 
-  local i
+# Wait for the bot launch_bot just started, then print its pid. `from` is the number of
+# log lines that existed before the launch: the dry run truncates its log and the live
+# run appends, so counting only newer lines keeps an old heartbeat from passing as a
+# fresh start.
+wait_for_ready() {
+  local from="$1" pid i
   for ((i = 1; i <= READY_TIMEOUT; i++)); do
     sleep 1
     if ! pid="$(running_pid)"; then
@@ -484,15 +616,29 @@ cmd_start() {
       tail -n 20 "$LOG" >&2
       return 1
     fi
-    if grep -q 'Bot heartbeat' "$LOG" 2>/dev/null; then
-      echo "started: pid $pid, $(strategy_name), $EXCHANGE $PAIR $TIMEFRAME, dry-run wallet $DRY_RUN_WALLET USDT"
-      echo "log: $LOG"
+    if tail -n +"$((from + 1))" "$LOG" 2>/dev/null | grep -q 'Bot heartbeat'; then
+      echo "$pid"
       return 0
     fi
   done
   echo "error: no heartbeat within ${READY_TIMEOUT}s; last log lines:" >&2
   tail -n 20 "$LOG" >&2
   return 1
+}
+
+cmd_start() {
+  require_engine
+  local pid
+  if pid="$(running_pid)"; then
+    echo "already running (pid $pid)"
+    return 0
+  fi
+  write_config
+  : > "$LOG"
+  launch_bot "$(strategy_name)"
+  pid="$(wait_for_ready 0)" || return 1
+  echo "started: pid $pid, $(strategy_name), $EXCHANGE $PAIR $TIMEFRAME, dry-run wallet $DRY_RUN_WALLET USDT"
+  echo "log: $LOG"
 }
 
 cmd_status() {
@@ -543,6 +689,63 @@ cmd_reset() {
   rm -f "$DB" "$DB-shm" "$DB-wal" "$PIDFILE"
   : > "$LOG"
   echo "dry-run state wiped ($USERDIR)"
+}
+
+# Live mode. Real orders, so every precondition is checked before anything is written:
+# an explicit confirmation, credentials present in the environment (and therefore never
+# on disk), a named strategy that is neither a harness fixture nor missing, and an
+# exposure the operator chose. Then it uses the same config writer and launcher as the
+# dry-run start, which is the point: live must not be a second, untested code path. The
+# log is appended to rather than truncated, because a restart must not destroy the
+# record of orders that actually executed.
+cmd_live_start() {
+  local key_set=0 secret_set=0 strategy_file=0
+  if [[ -n "${FREQTRADE__EXCHANGE__KEY:-}" ]]; then key_set=1; fi
+  if [[ -n "${FREQTRADE__EXCHANGE__SECRET:-}" ]]; then secret_set=1; fi
+  if [[ -n "$LIVE_STRATEGY" && -f "$LIVE_USERDIR/strategies/$LIVE_STRATEGY.py" ]]; then
+    strategy_file=1
+  fi
+  # Before require_engine: a missing confirmation, missing keys or an oversized bet is
+  # the answer the operator needs, and the guards must hold even where the engine is
+  # installed badly.
+  live_guard "${CONFIRM_LIVE:-0}" "$key_set" "$secret_set" "$LIVE_STRATEGY" "$strategy_file" ||
+    return 1
+  exposure_verdict "$STAKE_AMOUNT" "$MAX_OPEN_TRADES" "$LIVE_MAX_EXPOSURE" || return 1
+  require_engine
+
+  set_live_paths
+  local pid
+  if pid="$(running_pid)"; then
+    echo "live bot already running (pid $pid)"
+    return 0
+  fi
+  # The live log is appended to, so readiness must ignore lines a previous run wrote.
+  local from=0
+  if [[ -f "$LOG" ]]; then from="$(wc -l < "$LOG")"; fi
+  write_config
+  echo "WARNING: live mode places REAL orders on $EXCHANGE for $PAIR ($TIMEFRAME)"
+  echo "  userdir: $USERDIR"
+  echo "  db:      $DB"
+  echo "  log:     $LOG"
+  echo "  keys:    FREQTRADE__EXCHANGE__KEY/SECRET from the environment, never from a file"
+  launch_bot "$LIVE_STRATEGY"
+  pid="$(wait_for_ready "$from")" || return 1
+  echo "started: pid $pid, LIVE $EXCHANGE $PAIR $TIMEFRAME, strategy $LIVE_STRATEGY"
+  echo "log: $LOG"
+}
+
+cmd_live_status() {
+  set_live_paths
+  echo "mode: live (real funds) - userdir $USERDIR"
+  cmd_status
+}
+
+# Reads the live pidfile only, so it can never signal the dry-run bot (and `stop`
+# cannot signal the live one).
+cmd_live_stop() {
+  set_live_paths
+  echo "mode: live (real funds) - userdir $USERDIR"
+  cmd_stop
 }
 
 cmd_run() {
@@ -1052,7 +1255,149 @@ cmd_self_test() {
     return 1
   fi
 
-  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits, wrong exit path, a wrong-side stop and a mismatched row fail)"
+  # 10. live mode cannot be started by accident or into the dry-run state: no
+  # confirmation, missing credentials, a harness fixture or a missing strategy file is
+  # refused, and the generated live config is dry-run-free and credential-free.
+  rc=0; out="$(live_guard 0 1 1 LiveTrendStrategy 1 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test live guard started live without CONFIRM_LIVE=1" >&2
+    return 1
+  fi
+  case "$out" in
+    *"CONFIRM_LIVE=1"*) ;;
+    *) echo "FAIL: self-test live refusal did not name the confirmation flag: $out" >&2; return 1 ;;
+  esac
+  rc=0; out="$(live_guard 1 0 0 LiveTrendStrategy 1 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test live guard started live with no exchange credentials" >&2
+    return 1
+  fi
+  case "$out" in
+    *"FREQTRADE__EXCHANGE__KEY"*) ;;
+    *) echo "FAIL: self-test live refusal did not name the credential variables: $out" >&2; return 1 ;;
+  esac
+  rc=0; out="$(live_guard 1 1 0 LiveTrendStrategy 1 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test live guard started live with a key but no secret" >&2
+    return 1
+  fi
+  rc=0; out="$(live_guard 1 1 1 '' 1 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test live guard started live with no LIVE_STRATEGY" >&2
+    return 1
+  fi
+  rc=0; out="$(live_guard 1 1 1 ForceEntryStrategy 1 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test live guard accepted a harness fixture as the live strategy" >&2
+    return 1
+  fi
+  case "$out" in
+    *"harness fixture"*) ;;
+    *) echo "FAIL: self-test live refusal did not name the fixture: $out" >&2; return 1 ;;
+  esac
+  rc=0; out="$(live_guard 1 1 1 LiveTrendStrategy 0 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test live guard started live without the strategy file" >&2
+    return 1
+  fi
+  rc=0; out="$(live_guard 1 1 1 LiveTrendStrategy 1 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    echo "FAIL: self-test live guard refused a complete, confirmed live start: $out" >&2
+    return 1
+  fi
+
+  # Live state must never share the dry-run userdir, db or log: `reset` deletes the dry
+  # db, and a live bot restarted afterwards must still find its trade history.
+  # self-test is its own one-shot process, so retargeting the path globals here is
+  # harmless: nothing after this point reads the dry-run paths.
+  local live_userdir live_db live_cfg dry_userdir="$USERDIR" dry_db="$DB"
+  LIVE_USERDIR="$tmp/live"
+  set_live_paths
+  live_userdir="$USERDIR"
+  live_db="$DB"
+  if [[ "$live_userdir" == "$dry_userdir" || "$live_db" == "$dry_db" || "$live_db" != *.live.sqlite ]]; then
+    echo "FAIL: self-test live state shares the dry-run userdir/db ($live_userdir, $live_db)" >&2
+    return 1
+  fi
+
+  # ...and the config it writes must reference credentials, never contain them. The fake
+  # values exist only so the test can prove they do not reach the file; this process
+  # never starts a bot, and nothing here prints them.
+  mkdir -p "$USERDIR/strategies"
+  : > "$USERDIR/strategies/LiveTrendStrategy.py"
+  local fake_key="selftest-key-must-not-leak" fake_secret="selftest-secret-must-not-leak"
+  FREQTRADE__EXCHANGE__KEY="$fake_key"
+  FREQTRADE__EXCHANGE__SECRET="$fake_secret"
+  write_config > /dev/null
+  live_cfg="$CONFIG"
+  if [[ ! -s "$live_cfg" ]]; then
+    echo "FAIL: self-test live config was not written" >&2
+    return 1
+  fi
+  if ! grep -q '"dry_run": false' "$live_cfg"; then
+    echo "FAIL: self-test live config does not set dry_run false" >&2
+    return 1
+  fi
+  if grep -q 'dry_run_wallet' "$live_cfg"; then
+    echo "FAIL: self-test live config still carries a dry-run wallet" >&2
+    return 1
+  fi
+  if ! grep -q '"stoploss_on_exchange": true' "$live_cfg"; then
+    echo "FAIL: self-test live config does not place the stop-loss on the exchange" >&2
+    return 1
+  fi
+  if ! grep -q '"key": ""' "$live_cfg"; then
+    echo "FAIL: self-test live config does not leave the key empty for the environment" >&2
+    return 1
+  fi
+  if grep -qE "$fake_key|$fake_secret" "$live_cfg"; then
+    echo "FAIL: self-test live config wrote an exchange credential into a file" >&2
+    return 1
+  fi
+
+  # 11. the hard exposure cap: stake_amount x max_open_trades must stay under
+  # LIVE_MAX_EXPOSURE, so the dry-run defaults (100 x 3) refuse to start live until the
+  # operator picks a size, while the boundary itself passes.
+  rc=0; out="$(exposure_verdict 100 3 100 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test exposure cap allowed 100 x 3 above a 100 USDT cap" >&2
+    return 1
+  fi
+  case "$out" in
+    *"300.00 USDT"*"cap of 100 USDT"*) ;;
+    *) echo "FAIL: self-test exposure refusal did not name the exposure and the cap: $out" >&2; return 1 ;;
+  esac
+  rc=0; out="$(exposure_verdict 100 1 100 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    echo "FAIL: self-test exposure cap rejected exposure exactly at the cap: $out" >&2
+    return 1
+  fi
+  if [[ "$out" != *"100.00 USDT"* ]]; then
+    echo "FAIL: self-test exposure pass did not report the exposure: $out" >&2
+    return 1
+  fi
+  rc=0; out="$(exposure_verdict 50 2 100 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    echo "FAIL: self-test exposure cap rejected exposure under the cap: $out" >&2
+    return 1
+  fi
+  rc=0; out="$(exposure_verdict 100.5 1 100 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test exposure cap allowed exposure a fraction above the cap" >&2
+    return 1
+  fi
+  rc=0; out="$(exposure_verdict 100 -1 1000 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test exposure cap accepted unlimited (negative) max_open_trades" >&2
+    return 1
+  fi
+  rc=0; out="$(exposure_verdict abc 3 100 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test exposure cap accepted a non-numeric stake" >&2
+    return 1
+  fi
+
+  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits, wrong exit path, a wrong-side stop and a mismatched row fail; live start is refused without CONFIRM_LIVE=1, keys, a real strategy or an exposure under LIVE_MAX_EXPOSURE, and keeps its own dry-run-free, credential-free state)"
   return 0
 }
 
@@ -1061,7 +1406,7 @@ SECONDS_ARG=""
 for arg in "$@"; do
   case "$arg" in
     --force-entry) FORCE_ENTRY=1 ;;
-    start | status | logs | stop | reset | run | verify | verify-exit | verify-any | verify-stoploss | summary | self-test) COMMAND="$arg" ;;
+    start | status | logs | stop | reset | run | verify | verify-exit | verify-any | verify-stoploss | summary | self-test | live | live-status | live-stop) COMMAND="$arg" ;;
     '' | *[!0-9]*) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
     *) SECONDS_ARG="$arg" ;;
   esac
@@ -1080,5 +1425,8 @@ case "$COMMAND" in
   verify-stoploss) cmd_verify_stoploss ;;
   summary) cmd_summary ;;
   self-test) cmd_self_test ;;
+  live) cmd_live_start ;;
+  live-status) cmd_live_status ;;
+  live-stop) cmd_live_stop ;;
   *) usage; exit 2 ;;
 esac
