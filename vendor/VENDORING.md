@@ -78,6 +78,7 @@ bash scripts/freqtrade-dryrun.sh logs        # follow the log
 bash scripts/freqtrade-dryrun.sh stop        # graceful SIGINT, escalates to SIGTERM
 bash scripts/freqtrade-dryrun.sh run 120     # start, watch for N seconds, report, stop
 bash scripts/freqtrade-dryrun.sh reset       # stop + wipe sqlite DB and log
+bash scripts/freqtrade-dryrun.sh self-test   # gate self-test: no engine, no network
 ```
 
 `verify` is the CI-style gate: it resets state, runs the harness strategy
@@ -126,23 +127,42 @@ Harness details worth knowing:
 - Signals depend on candle closes; a 45s window may legitimately show zero entries.
   Use `reset` between experiments so simulated trades and wallet history do not carry
   over. This is still not a profitability test.
+- `verify-any` archives every attempt to
+  `var/freqtrade-dryrun/logs/attempts/verify-<exchange>.log`, because all candidates
+  share (and `cmd_reset` truncates) one live log — without the archive a red run would
+  keep only the last venue's evidence. Venues skipped by the probe get a one-line note
+  instead of a log. The directory is cleared at the start of each `verify-any`.
+- `run` and `verify` (so every `verify-any` candidate) install an `EXIT`/`INT`/`TERM`
+  trap that stops the bot. A cancelled CI job or a Ctrl-C therefore cannot leave a
+  detached `setsid` process holding the sqlite lock for the next run to trip over;
+  the harness exits 130 with `interrupted; stopping the bot` on the signal path.
+- `self-test` exercises the gate's verdict function and error matcher against
+  temporary logs: a clean log plus a closed trade must pass, the same log with an
+  injected ` - ERROR - ` or `Traceback` must fail and quote that line, and a missing
+  closed trade must fail. It needs no engine, network or exchange, and CI runs it
+  before the install so a broken matcher fails in seconds instead of after 15 minutes.
 
 ## CI
 
 `.github/workflows/dryrun-verify.yml` runs the gate on pull requests and pushes that
 touch the harness, the pin, or the vendoring docs (plus manual dispatch):
 
-1. `scripts/fetch-freqtrade.sh --install` on Python 3.12 (pip downloads cached, venv
+1. `scripts/freqtrade-dryrun.sh self-test` first, before anything is installed: it
+   proves the error matcher still fails on an injected ` - ERROR - ` line, so a broken
+   pattern cannot silently turn the gate into a rubber stamp
+2. `scripts/fetch-freqtrade.sh --install` on Python 3.12 (pip downloads cached, venv
    rebuilt every run so a stale editable install cannot mask a bad checkout)
-2. `scripts/freqtrade-dryrun.sh verify-any 120` walks the candidate list in order
+3. `scripts/freqtrade-dryrun.sh verify-any 120` walks the candidate list in order
    (`CANDIDATES`, default `okx kraken bybit gateio kucoin coinbase`). Each candidate is first
    probed through the engine's own ccxt (load markets, fetch five real candles for the
    pair) and then put through the full verify gate, so a venue is only accepted if
    freqtrade itself can run the loop there
-3. probe failures (US geo-block) and verify failures (freqtrade-level rejection,
+4. probe failures (US geo-block) and verify failures (freqtrade-level rejection,
    transient outage) both fall through to the next candidate; the job goes red only
    when every candidate fails, and the failure names the stage for each one
-4. uploads `var/freqtrade-dryrun/logs/dryrun.log` as an artifact, always
+5. uploads the live log and `var/freqtrade-dryrun/logs/attempts/` as an artifact,
+   always — one archived log (or probe-skip note) per candidate, so a red run explains
+   every venue it rejected rather than only the one that ran last
 
 GitHub runners are US-hosted and venues geo-block US IPs (Binance answers 451 from
 this host), so CI must not hardcode one exchange. The repo variable

@@ -9,6 +9,7 @@
 # Usage:
 #   bash scripts/freqtrade-dryrun.sh verify [secs]  # forced entry, assert sqlite row (gate)
 #   bash scripts/freqtrade-dryrun.sh verify-any [secs]  # verify, falling through candidates
+#   bash scripts/freqtrade-dryrun.sh self-test      # fast gate self-test (no engine, no network)
 #   bash scripts/freqtrade-dryrun.sh start          # background (setsid, survives the shell)
 #   bash scripts/freqtrade-dryrun.sh status         # pid, uptime, heartbeats, trades, log tail
 #   bash scripts/freqtrade-dryrun.sh logs           # follow the log
@@ -35,6 +36,7 @@ CONFIG="$USERDIR/config_dryrun.json"
 PIDFILE="$USERDIR/freqtrade.pid"
 LOG="$USERDIR/logs/dryrun.log"
 DB="$USERDIR/tradesv3.dryrun.sqlite"
+ATTEMPTS="$USERDIR/logs/attempts"
 
 EXCHANGE_ENV="${EXCHANGE:-}"
 EXCHANGE="${EXCHANGE:-okx}"
@@ -45,6 +47,7 @@ DRY_RUN_WALLET="${DRY_RUN_WALLET:-1000}"
 MAX_OPEN_TRADES="${MAX_OPEN_TRADES:-3}"
 READY_TIMEOUT="${READY_TIMEOUT:-90}"
 FORCE_ENTRY="${FORCE_ENTRY:-0}"
+STOP_ON_EXIT=0
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -130,7 +133,7 @@ running_pid() {
 }
 
 error_count() {
-  grep -cE ' - ERROR - |Traceback' "$LOG" 2>/dev/null || true
+  grep -cE ' - ERROR - |Traceback' "${1:-$LOG}" 2>/dev/null || true
 }
 
 db_count() {
@@ -185,6 +188,54 @@ print(
     f"amount={row[4]:.8f} profit_abs={row[5]:+.4f} exit_reason={row[6]} closed_at={row[7]}"
 )
 PY
+}
+
+# Gate verdict: the single place that decides pass/fail for `verify`. Split out from
+# cmd_verify so `self-test` can exercise the exact boundary in milliseconds, without
+# an engine install or an exchange.
+verify_verdict() {
+  local closed="$1" errors="$2" log="$3" secs="$4" detail="$5"
+  if ((closed == 0)); then
+    echo "FAIL: no closed trade within ${secs}s (entry and/or exit did not complete)" >&2
+    return 1
+  fi
+  if ((errors > 0)); then
+    echo "FAIL: $errors error line(s) in $log" >&2
+    grep -E ' - ERROR - |Traceback' "$log" | tail -n 5 >&2 || true
+    return 1
+  fi
+  echo "PASS: $closed simulated trade(s) entered and closed in sqlite -> $detail"
+  return 0
+}
+
+# verify-any runs every candidate through the same live log, and cmd_reset truncates
+# it, so without archiving only the last venue's log would reach the CI artifact.
+archive_attempt() {
+  local exchange="$1" note="${2:-}"
+  mkdir -p "$ATTEMPTS"
+  if [[ -n "$note" ]]; then
+    printf '%s\n' "$note" > "$ATTEMPTS/verify-$exchange.log"
+  elif [[ -s "$LOG" ]]; then
+    cp -f "$LOG" "$ATTEMPTS/verify-$exchange.log"
+  fi
+}
+
+# Stop the bot if this shell is interrupted or exits mid-gate (CI cancellation,
+# Ctrl-C, a `set -e` failure). Without it a cancelled verify leaves a detached
+# setsid bot holding the sqlite lock, and the next run fights stale state.
+stop_if_running() {
+  [[ "$STOP_ON_EXIT" == "1" ]] || return 0
+  running_pid >/dev/null || return 0
+  cmd_stop >/dev/null 2>&1 || true
+}
+
+begin_stop_guard() {
+  STOP_ON_EXIT=1
+  trap 'guard_rc=$?; stop_if_running; exit $guard_rc' EXIT
+  # Stop directly here: the guard flag exists for the EXIT path, so clearing it
+  # before calling the guarded helper would make the signal a no-op and leave the
+  # bot running until the shell is gone.
+  trap 'echo "interrupted; stopping the bot" >&2; cmd_stop >/dev/null 2>&1 || true; STOP_ON_EXIT=0; exit 130' INT TERM
 }
 
 cmd_start() {
@@ -281,6 +332,7 @@ cmd_reset() {
 
 cmd_run() {
   local secs="${1:-120}"
+  begin_stop_guard
   cmd_start
   echo "watching the loop for ${secs}s..."
   local i
@@ -315,6 +367,7 @@ cmd_run() {
 
 cmd_verify() {
   local secs="${1:-90}"
+  begin_stop_guard
   FORCE_ENTRY=1
   cmd_reset >/dev/null
   cmd_start
@@ -337,17 +390,7 @@ cmd_verify() {
   cmd_status || true
   cmd_stop
 
-  if ((closed == 0)); then
-    echo "FAIL: no closed trade within ${secs}s (entry and/or exit did not complete)" >&2
-    return 1
-  fi
-  if ((errors > 0)); then
-    echo "FAIL: $errors error line(s) in $LOG" >&2
-    grep -E ' - ERROR - |Traceback' "$LOG" | tail -n 5 >&2
-    return 1
-  fi
-  echo "PASS: $closed simulated trade(s) entered and closed in sqlite -> $detail"
-  return 0
+  verify_verdict "$closed" "$errors" "$LOG" "$secs" "$detail"
 }
 
 # CI gate: try each candidate until the real verify gate passes on one of them.
@@ -363,16 +406,23 @@ cmd_verify_any() {
 
   local exchange
   local failed=()
+  # Fresh attempt logs per invocation, so an artifact never mixes venues from an
+  # earlier local run.
+  rm -f "$ATTEMPTS"/*.log
   for exchange in $candidates; do
     echo "=== verify-any: $exchange ==="
     # Cheap gate first, same ccxt the engine uses: skips geo-blocked venues in
     # seconds instead of burning a full verify timeout on a dead endpoint.
     if ! PAIR="$PAIR" EXCHANGE="$exchange" bash "$ROOT/scripts/freqtrade-pick-exchange.sh" > /dev/null; then
       echo "skip $exchange: unreachable from this host (probe failed)" >&2
+      archive_attempt "$exchange" "skipped: ccxt probe failed on this host"
       failed+=("$exchange: probe")
       continue
     fi
-    if ( EXCHANGE="$exchange"; cmd_verify "$secs" ); then
+    local rc=0
+    ( EXCHANGE="$exchange"; cmd_verify "$secs" ) || rc=$?
+    archive_attempt "$exchange"
+    if ((rc == 0)); then
       echo "PASS: live loop verified on $exchange"
       return 0
     fi
@@ -384,12 +434,75 @@ cmd_verify_any() {
   return 1
 }
 
+# Fast gate self-test: no engine, no network, no exchange. Proves the verdict that
+# guards CI still fails on an injected ` - ERROR - ` line and still passes a closed
+# trade, so a broken pattern or a refactor cannot quietly turn the gate into a
+# rubber stamp.
+cmd_self_test() {
+  # Global, not local: the EXIT trap runs after this function's scope is gone.
+  SELF_TEST_TMP="$(mktemp -d)"
+  trap 'rm -rf "${SELF_TEST_TMP:-}"' EXIT
+  local tmp="$SELF_TEST_TMP"
+  local log="$tmp/dryrun.log"
+  local rc=0 out
+
+  printf '%s\n' \
+    '2026-12-03 00:00:00,000 - freqtrade.freqtradebot - INFO - Bot heartbeat' \
+    '2026-12-03 00:00:05,000 - freqtrade.freqtradebot - INFO - Long signal found' \
+    > "$log"
+
+  # 1. a clean log with one closed trade must pass
+  out="$(verify_verdict 1 0 "$log" 90 'id=1 exit_reason=forced_exit' 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    echo "FAIL: self-test expected PASS for a clean log with a closed trade (exit $rc)" >&2
+    echo "$out" >&2
+    return 1
+  fi
+
+  # 2. the same log plus one injected ERROR line must fail, for that reason
+  cp -f "$log" "$tmp/injected.log"
+  echo '2026-12-03 00:00:10,000 - freqtrade.freqtradebot - ERROR - injected failure' \
+    >> "$tmp/injected.log"
+  rc=0
+  out="$(verify_verdict 1 "$(error_count "$tmp/injected.log")" "$tmp/injected.log" 90 'id=1' 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test gate passed a log containing an ERROR line" >&2
+    return 1
+  fi
+  case "$out" in
+    *"FAIL: 1 error line"*) ;;
+    *) echo "FAIL: self-test gate failed for the wrong reason: $out" >&2; return 1 ;;
+  esac
+  case "$out" in
+    *"injected failure"*) ;;
+    *) echo "FAIL: self-test did not surface the injected line: $out" >&2; return 1 ;;
+  esac
+
+  # 3. a traceback counts as an error too
+  printf 'Traceback (most recent call last):\n' > "$tmp/traceback.log"
+  if [[ "$(error_count "$tmp/traceback.log")" != "1" ]]; then
+    echo "FAIL: self-test did not count a Traceback as an error" >&2
+    return 1
+  fi
+
+  # 4. no closed trade is still a failure, even with a clean log
+  rc=0
+  out="$(verify_verdict 0 0 "$log" 90 'none' 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test gate passed with no closed trade" >&2
+    return 1
+  fi
+
+  echo "PASS: self-test (closed trade passes; injected ERROR and missing trade fail)"
+  return 0
+}
+
 COMMAND=""
 SECONDS_ARG=""
 for arg in "$@"; do
   case "$arg" in
     --force-entry) FORCE_ENTRY=1 ;;
-    start | status | logs | stop | reset | run | verify | verify-any) COMMAND="$arg" ;;
+    start | status | logs | stop | reset | run | verify | verify-any | self-test) COMMAND="$arg" ;;
     '' | *[!0-9]*) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
     *) SECONDS_ARG="$arg" ;;
   esac
@@ -404,5 +517,6 @@ case "$COMMAND" in
   run) cmd_run "${SECONDS_ARG:-120}" ;;
   verify) cmd_verify "${SECONDS_ARG:-90}" ;;
   verify-any) cmd_verify_any "${SECONDS_ARG:-120}" ;;
+  self-test) cmd_self_test ;;
   *) usage; exit 2 ;;
 esac

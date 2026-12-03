@@ -51,6 +51,11 @@ jobs:
           restore-keys: |
             pip-${{ runner.os }}-py312-
 
+      # Seconds, no engine and no network: guards the assertion the long gate below
+      # depends on, so a broken error matcher cannot silently pass everything.
+      - name: Self-test the verify gate
+        run: bash scripts/freqtrade-dryrun.sh self-test
+
       - name: Materialise vendored engine and venv
         run: bash scripts/fetch-freqtrade.sh --install
 
@@ -72,6 +77,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: freqtrade-dryrun-log
-          path: var/freqtrade-dryrun/logs/dryrun.log
+          # Every candidate's log, not just the venue that ran last: a red run has
+          # to explain each venue it rejected, including the probe skips.
+          path: |
+            var/freqtrade-dryrun/logs/dryrun.log
+            var/freqtrade-dryrun/logs/attempts/
           if-no-files-found: ignore
           retention-days: 7
