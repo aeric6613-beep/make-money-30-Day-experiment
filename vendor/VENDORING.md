@@ -242,7 +242,8 @@ is refused unless it is asked for explicitly:
 export FREQTRADE__EXCHANGE__KEY=...      # environment only, never a file
 export FREQTRADE__EXCHANGE__SECRET=...
 export LIVE_STRATEGY=MyLiveStrategy      # must exist in var/freqtrade-live/strategies/
-export LIVE_MAX_EXPOSURE=100             # USDT: stake_amount x max_open_trades
+export LIVE_MAX_EXPOSURE=100             # USDT: stake x max_open_trades x leverage
+export LIVE_MAX_LEVERAGE=1               # spot only; see the leverage ceiling below
 CONFIRM_LIVE=1 bash scripts/freqtrade-dryrun.sh live
 bash scripts/freqtrade-dryrun.sh live-status
 bash scripts/freqtrade-dryrun.sh live-stop
@@ -267,12 +268,32 @@ bash scripts/freqtrade-dryrun.sh live-stop
   `StopLossExitStrategy`, `SampleStrategy` — they enter and exit continuously or wait
   for a fixed clock), and its `.py` must already exist in the live userdir. The harness
   never copies a fixture into live.
-- Hard exposure cap, checked after `live_guard`: `stake_amount x max_open_trades` must
-  not exceed `LIVE_MAX_EXPOSURE` (USDT, default 100), so the dry-run defaults
-  (100 x 3 = 300) refuse to start live until the operator picks a size. The refusal
-  names the product and the cap. `exposure_verdict` is pure and self-tested: exactly at
-  the cap passes, a cent over fails, and a non-numeric stake or a negative/unlimited
-  `MAX_OPEN_TRADES` is rejected instead of multiplied.
+- Hard exposure cap, checked after `live_guard`: `stake_amount x max_open_trades x
+  leverage` must not exceed `LIVE_MAX_EXPOSURE` (USDT, default 100), so the dry-run
+  defaults (100 x 3 x 1 = 300) refuse to start live until the operator picks a size.
+  The refusal names the whole product and the cap. `exposure_verdict` is pure and
+  self-tested: exactly at the cap passes, a cent over fails, leverage multiplies (50 x
+  1 x 2 = 100 fits a 100 cap, 100 x 2 x 2 = 400 does not), and a non-numeric stake, a
+  non-numeric or sub-1 leverage ceiling, or a negative/unlimited `MAX_OPEN_TRADES` is
+  rejected instead of multiplied.
+- Leverage ceiling, `LIVE_MAX_LEVERAGE`, checked before the cap because it decides the
+  factor the cap uses. The engine takes leverage from the strategy's `leverage()`
+  callback and clamps it only to the exchange maximum, and only outside spot mode
+  (`FreqtradeBot._get_valid_enter_price_and_stake`); there is no config value it could
+  be clamped to, so a shell harness cannot bound it at runtime. Live therefore writes
+  `"trading_mode": "spot"` (leverage structurally 1) and `leverage_guard` refuses the
+  two ways around that pin: a declared `LIVE_MAX_LEVERAGE` above 1, and
+  `FREQTRADE__TRADING_MODE` / `FREQTRADE__MARGIN_MODE` overrides, which would otherwise
+  switch the engine into futures behind the generated config. The refusal says so and
+  points at `LIVE_MAX_EXPOSURE` for sizing instead. A strategy cannot multiply real
+  exposure past the cap because it never gets leverage to multiply with.
+- Sizing overrides refused: the cap is computed from `STAKE_AMOUNT` and
+  `MAX_OPEN_TRADES`, but freqtrade deep-merges `FREQTRADE__*` over the config it loads, so
+  `FREQTRADE__STAKE_AMOUNT` or `FREQTRADE__MAX_OPEN_TRADES` in the operator's environment
+  would replace exactly the values that were checked and the cap would pass on numbers
+  the bot never uses. `sizing_override_guard` refuses both (unset is fine) and says to set
+  the harness variable instead; self-test 13 covers it alongside the cap and leverage
+  cases.
 - One implementation, not two: `write_config` emits both configs, switched by
   `HARNESS_MODE`, which `set_live_paths` sets in the same call that retargets the paths,
   and `launch_bot` + `wait_for_ready` start both bots. The only branches are the fields
@@ -291,8 +312,10 @@ bash scripts/freqtrade-dryrun.sh live-stop
   refused, a complete start passes, the live paths differ from the dry-run paths, and
   the config it writes has `dry_run: false`, no dry-run wallet, an exchange-side stop
   and no credential in it (injected fake values must not appear). It also pins the
-  exposure cap's boundary arithmetic and its refusals, so the cap cannot quietly become
-  advisory.
+  exposure cap's boundary arithmetic (including the leverage factor) and its refusals,
+  and the leverage guard (spot passes; a ceiling above 1, a futures trading-mode
+  override, a margin-mode override and a non-numeric or sub-1 ceiling are refused), so
+  the cap cannot quietly become advisory.
 - Still not covered by any gate, and outside this scaffold: a real order path,
   reconciliation against the exchange, alerting, and a kill switch beyond `live-stop`.
   No CI job runs live mode.
