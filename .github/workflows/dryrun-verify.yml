@@ -1,6 +1,11 @@
 name: Dry-run harness
 
 on:
+  # The only trigger that needs no push. Exchange endpoints and API behaviour drift on
+  # their own, so without this the live loop could stay broken for days and every gate
+  # would still be green on the last commit that happened to touch it.
+  schedule:
+    - cron: "17 4 * * *"
   workflow_dispatch:
   push:
     branches:
@@ -26,8 +31,11 @@ on:
 permissions:
   contents: read
 
+# Scoped by event as well as ref: a nightly run and a push run share no state, and a
+# routine push cancelling the nightly gate would hide the very drift it exists to catch
+# until the next night.
 concurrency:
-  group: dryrun-verify-${{ github.ref }}
+  group: dryrun-verify-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:

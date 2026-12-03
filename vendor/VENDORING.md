@@ -88,9 +88,14 @@ bash scripts/freqtrade-dryrun.sh self-test   # gate self-test: no engine, no net
 trade row appears, stops the bot, then exits 0 only if both order sides completed
 (`is_open = 0` with `close_rate` and `exit_reason` populated), the log shows no
 errors, and the trade exited through the path the gate asked for
-(`exit_reason=forced_exit`). The harness strategy enters once (only while no trade
-exists) and exits only while a trade is open, which also avoids freqtrade ignoring
-entries that arrive on the same candle as an exit signal. `run` also exits non-zero
+(`exit_reason=forced_exit`). It also checks the row's identity, not just its exit
+reason: `pair` must be the configured pair, `exchange` the venue the run was pointed
+at, `amount` filled at roughly the configured stake, and `close_rate` within 10% of
+`open_rate`. A closed row with the right exit reason could otherwise still be the
+wrong trade — another pair, a stale venue, an unfilled amount or a nonsense fill
+price — and the gate would call it a pass (`row_verdict`). The harness strategy enters
+once (only while no trade exists) and exits only while a trade is open, which also
+avoids freqtrade ignoring entries that arrive on the same candle as an exit signal. `run` also exits non-zero
 when the bot logged a ` - ERROR - ` line or a traceback during the window, and when
 the process dies early. Both commands print the captured error count.
 
@@ -222,12 +227,20 @@ Harness details worth knowing:
   tolerance from quietly widening into a pass for a genuine primary-venue failure. It
   also pins the offline stop-loss verdict (`stoploss_verdict`): one `stop_loss` trade at
   -2.29% passes, while an ROI exit, no trade at all, or a -0.05% break-even "stop"
-  fails, so the backtest gate cannot decay into a green run that proves nothing.
+  fails, so the backtest gate cannot decay into a green run that proves nothing. The
+  row-identity assertions are pinned the same way: a matching row passes, while a wrong
+  pair, a wrong venue, a zero amount and a zero/implausible close price each fail.
 
 ## CI
 
 `.github/workflows/dryrun-verify.yml` runs the gate on pull requests and pushes that
-touch the harness, the pin, or the vendoring docs (plus manual dispatch):
+touch the harness, the pin, or the vendoring docs, on manual dispatch, and **nightly at
+04:17 UTC** (`schedule`), because nothing else fires without a commit: an exchange
+endpoint can drift and break the live loop while every gate stays green on the last
+commit that touched it. Scheduled runs get their own concurrency group, so a push
+neither cancels the nightly gate nor is cancelled by it:
+
+All four jobs run on every trigger:
 
 `shellcheck` (runs in seconds): `shellcheck -x` over the four harness scripts
 (`fetch-freqtrade.sh`, `freqtrade-dryrun.sh`, `freqtrade-pick-exchange.sh`,

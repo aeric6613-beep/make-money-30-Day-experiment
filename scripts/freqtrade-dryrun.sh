@@ -236,13 +236,32 @@ import sys
 
 con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 row = con.execute(
-    "SELECT id, pair, open_rate, close_rate, amount, close_profit_abs, exit_reason, close_date "
+    "SELECT id, pair, exchange, open_rate, close_rate, amount, close_profit_abs, exit_reason, close_date "
     "FROM trades WHERE is_open = 0 ORDER BY id DESC LIMIT 1"
 ).fetchone()
 print(
-    f"id={row[0]} pair={row[1]} open_rate={row[2]:.2f} close_rate={row[3]:.2f} "
-    f"amount={row[4]:.8f} profit_abs={row[5]:+.4f} exit_reason={row[6]} closed_at={row[7]}"
+    f"id={row[0]} pair={row[1]} exchange={row[2]} open_rate={row[3]:.2f} "
+    f"close_rate={row[4]:.2f} amount={row[5]:.8f} profit_abs={row[6]:+.4f} "
+    f"exit_reason={row[7]} closed_at={row[8]}"
 )
+PY
+}
+
+# The identity fields of that same row as one TSV line, for the assertions below:
+# pair, exchange, amount, open_rate, close_rate. Separate from db_latest_closed because
+# that one is formatted for humans, and parsing formatted text is how gates go fragile.
+db_latest_closed_row() {
+  [[ -f "$DB" ]] || { echo "missing"; return 0; }
+  "$FT_PY" - "$DB" <<'PY' 2>/dev/null || echo "unreadable"
+import sqlite3
+import sys
+
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+row = con.execute(
+    "SELECT pair, exchange, amount, open_rate, close_rate "
+    "FROM trades WHERE is_open = 0 ORDER BY id DESC LIMIT 1"
+).fetchone()
+print("\t".join("" if v is None else str(v) for v in row))
 PY
 }
 
@@ -289,6 +308,39 @@ verify_verdict() {
     return 1
   fi
   echo "PASS: $closed simulated trade(s) entered and closed in sqlite -> $detail"
+  return 0
+}
+
+# Row-identity verdict: an exit reason alone does not prove the gate ran the trade it
+# configured. A close on the wrong pair, through the wrong venue, with a zero (or
+# price-swapped) amount, or at a close price no exit order could have produced would
+# all still satisfy the exit-reason check, so they are asserted here. Pure, so
+# `self-test` pins each one. `want_stake` is a band, not an equality: the gate cares
+# that the amount was filled at roughly the configured stake, not how freqtrade
+# rounds a simulated fill.
+row_verdict() {
+  local want_pair="$1" want_venue="$2" want_stake="$3"
+  local pair="$4" venue="$5" amount="$6" open_rate="$7" close_rate="$8"
+  if [[ "${pair^^}" != "${want_pair^^}" ]]; then
+    echo "FAIL: closed trade is '${pair:-missing}', expected '$want_pair'" >&2
+    return 1
+  fi
+  if [[ "${venue,,}" != "${want_venue,,}" ]]; then
+    echo "FAIL: closed trade came from '${venue:-missing}', expected '$want_venue'" >&2
+    return 1
+  fi
+  if ! awk -v a="$amount" -v o="$open_rate" -v s="$want_stake" \
+    'BEGIN { exit !(a > 0 && o > 0 && a * o >= 0.5 * s && a * o <= 1.5 * s) }'; then
+    echo "FAIL: closed trade filled ${amount:-missing} at ${open_rate:-missing}," \
+      "not about the ${want_stake} USDT stake (zero, swapped or unfilled amount)" >&2
+    return 1
+  fi
+  if ! awk -v o="$open_rate" -v c="$close_rate" \
+    'BEGIN { exit !(c > 0 && c / o >= 0.9 && c / o <= 1.1) }'; then
+    echo "FAIL: close price ${close_rate:-missing} is not within 10% of open price" \
+      "${open_rate:-missing} (no exit order could have filled there)" >&2
+    return 1
+  fi
   return 0
 }
 
@@ -549,12 +601,21 @@ cmd_verify() {
     fi
   done
 
-  local errors detail actual
+  local errors detail actual row row_pair row_venue row_amount row_open row_close
   errors="$(error_count)"
   detail="$(db_latest_closed)"
   actual="$(db_last_exit_reason)"
+  row="$(db_latest_closed_row)"
   cmd_status || true
   cmd_stop
+
+  # Identity first, so a broken row is named as such instead of as a wrong exit path.
+  # Skipped when nothing closed: verify_verdict explains that case better.
+  if ((closed > 0)); then
+    IFS=$'\t' read -r row_pair row_venue row_amount row_open row_close <<<"$row"
+    row_verdict "$PAIR" "$EXCHANGE" "$STAKE_AMOUNT" \
+      "$row_pair" "$row_venue" "$row_amount" "$row_open" "$row_close" || return 1
+  fi
 
   verify_verdict "$closed" "$errors" "$LOG" "$secs" "$detail" "$expected" "$actual"
 }
@@ -954,7 +1015,44 @@ cmd_self_test() {
     return 1
   fi
 
-  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits, wrong exit path and a wrong-side stop fail)"
+  # 9. the row-identity assertions: a matching row passes, while a wrong pair, a wrong
+  # venue, a zero/unfilled amount or an implausible close price fails even though the
+  # closed row and its exit reason are fine — which is all the gate checked before.
+  rc=0; out="$(row_verdict BTC/USDT okx 100 BTC/USDT OKX 0.0016860 59212.10 59220.30 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    echo "FAIL: self-test rejected a matching row: $out" >&2
+    return 1
+  fi
+  rc=0; out="$(row_verdict BTC/USDT okx 100 ETH/USDT okx 0.05 2000.00 1999.00 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test row gate passed a trade on the wrong pair" >&2
+    return 1
+  fi
+  case "$out" in
+    *"closed trade is 'ETH/USDT', expected 'BTC/USDT'"*) ;;
+    *) echo "FAIL: self-test wrong-pair failure did not name both pairs: $out" >&2; return 1 ;;
+  esac
+  rc=0; out="$(row_verdict BTC/USDT okx 100 BTC/USDT kraken 0.0016860 59212.10 59220.30 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test row gate passed a trade from the wrong venue" >&2
+    return 1
+  fi
+  case "$out" in
+    *"came from 'kraken', expected 'okx'"*) ;;
+    *) echo "FAIL: self-test wrong-venue failure did not name both venues: $out" >&2; return 1 ;;
+  esac
+  rc=0; out="$(row_verdict BTC/USDT okx 100 BTC/USDT okx 0 59212.10 59220.30 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test row gate passed a zero-amount row (entry never filled)" >&2
+    return 1
+  fi
+  rc=0; out="$(row_verdict BTC/USDT okx 100 BTC/USDT okx 0.0016860 59212.10 0 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test row gate passed a zero close price" >&2
+    return 1
+  fi
+
+  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits, wrong exit path, a wrong-side stop and a mismatched row fail)"
   return 0
 }
 
