@@ -116,6 +116,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      # A green run has to be auditable from the run page alone: name the venue that
+      # actually verified and how every other candidate ended, so nobody has to
+      # download the artifacts to find out which venue was exercised.
+      - name: Write run summary
+        if: always()
+        run: bash scripts/freqtrade-dryrun.sh summary >> "$GITHUB_STEP_SUMMARY"
+
   # The job above proves *a* live loop runs. That means a regression on the primary
   # venue — OKX, the harness default and what local runs use — can pass CI on a
   # fallback venue while every real dry run is broken. This job pins OKX with
@@ -177,3 +184,10 @@ jobs:
             var/freqtrade-dryrun/logs/attempts/
           if-no-files-found: ignore
           retention-days: 7
+
+      # A green run has to be auditable from the run page alone: name the venue that
+      # actually verified and how every other candidate ended, so nobody has to
+      # download the artifacts to find out which venue was exercised.
+      - name: Write run summary
+        if: always()
+        run: bash scripts/freqtrade-dryrun.sh summary >> "$GITHUB_STEP_SUMMARY"

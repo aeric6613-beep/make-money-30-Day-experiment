@@ -9,6 +9,7 @@
 # Usage:
 #   bash scripts/freqtrade-dryrun.sh verify [secs]  # forced entry, assert sqlite row (gate)
 #   bash scripts/freqtrade-dryrun.sh verify-any [secs]  # verify, falling through candidates
+#   bash scripts/freqtrade-dryrun.sh summary        # markdown: how the last verify-any went
 #   bash scripts/freqtrade-dryrun.sh self-test      # fast gate self-test (no engine, no network)
 #   bash scripts/freqtrade-dryrun.sh start          # background (setsid, survives the shell)
 #   bash scripts/freqtrade-dryrun.sh status         # pid, uptime, heartbeats, trades, log tail
@@ -38,6 +39,7 @@ PIDFILE="$USERDIR/freqtrade.pid"
 LOG="$USERDIR/logs/dryrun.log"
 DB="$USERDIR/tradesv3.dryrun.sqlite"
 ATTEMPTS="$USERDIR/logs/attempts"
+RESULTS="$ATTEMPTS/results.tsv"
 
 EXCHANGE_ENV="${EXCHANGE:-}"
 EXCHANGE="${EXCHANGE:-okx}"
@@ -250,6 +252,52 @@ archive_attempt() {
   fi
 }
 
+# One machine-readable line per candidate, so the workflow can publish a run summary
+# without downloading the archived logs. Columns: venue, outcome, seconds, detail.
+record_attempt() {
+  local exchange="$1" outcome="$2" secs="$3" detail="${4:-}"
+  mkdir -p "$ATTEMPTS"
+  printf '%s\t%s\t%s\t%s\n' "$exchange" "$outcome" "$secs" "$detail" >> "$RESULTS"
+}
+
+# Markdown for $GITHUB_STEP_SUMMARY (and for a human reading the terminal): the venue
+# that actually verified, then how every other candidate ended.
+render_summary() {
+  local file="$1"
+  if [[ ! -s "$file" ]]; then
+    echo "_No verify-any attempt was recorded in this run._"
+    return 0
+  fi
+  local verified
+  verified="$(awk -F'\t' '$2 == "verified" { printf "%s%s", sep, $1; sep = ", " }' "$file")"
+  echo "## Dry-run live-loop gate"
+  echo
+  if [[ -n "$verified" ]]; then
+    echo "Verified venue: \`$verified\`"
+  else
+    echo "Verified venue: none - the gate did not pass"
+  fi
+  echo
+  echo "| Venue | Outcome | Seconds | Detail |"
+  echo "| --- | --- | ---: | --- |"
+  local exchange outcome secs detail label
+  while IFS=$'\t' read -r exchange outcome secs detail; do
+    case "$outcome" in
+      verified) label="verified" ;;
+      probe-skipped) label="probe rejected" ;;
+      budget-skipped) label="budget skipped" ;;
+      verify-failed) label="**verify failed**" ;;
+      *) label="$outcome" ;;
+    esac
+    printf "| \`%s\` | %s | %s | %s |\n" "$exchange" "$label" "$secs" "$detail"
+  done < "$file"
+  echo
+}
+
+cmd_summary() {
+  render_summary "$RESULTS"
+}
+
 # Stop the bot if this shell is interrupted or exits mid-gate (CI cancellation,
 # Ctrl-C, a `set -e` failure). Without it a cancelled verify leaves a detached
 # setsid bot holding the sqlite lock, and the next run fights stale state.
@@ -455,17 +503,19 @@ cmd_verify_any() {
   local exchange slice
   local failed=()
   local unspent=()
-  local attempted=0
+  local attempted=0 started=0 elapsed=0
   echo "verify-any: ${budget}s budget for [${candidates// /, }], ${secs}s per candidate"
-  # Fresh attempt logs per invocation, so an artifact never mixes venues from an
-  # earlier local run.
-  rm -f "$ATTEMPTS"/*.log
+  # Fresh attempt logs and results per invocation, so an artifact never mixes venues
+  # from an earlier local run.
+  rm -f "$ATTEMPTS"/*.log "$RESULTS"
   for exchange in $candidates; do
+    started=$SECONDS
     # The probe below is not free either, so the slice is taken only after checking
     # that enough of the budget is left to make an attempt worth starting.
     if ! slice="$(budget_slice "$deadline" "$secs" "$MIN_VERIFY_SLICE")"; then
       echo "budget: ${budget}s spent before $exchange; not starting another attempt" >&2
       archive_attempt "$exchange" "skipped: verify-any ${budget}s time budget exhausted"
+      record_attempt "$exchange" budget-skipped 0 "not started: ${budget}s budget exhausted"
       unspent+=("$exchange")
       continue
     fi
@@ -475,6 +525,8 @@ cmd_verify_any() {
     if ! PAIR="$PAIR" EXCHANGE="$exchange" bash "$ROOT/scripts/freqtrade-pick-exchange.sh" > /dev/null; then
       echo "skip $exchange: unreachable from this host (probe failed)" >&2
       archive_attempt "$exchange" "skipped: ccxt probe failed on this host"
+      record_attempt "$exchange" probe-skipped "$((SECONDS - started))" \
+        "ccxt probe rejected the venue (geo-block or outage)"
       failed+=("$exchange: probe")
       continue
     fi
@@ -482,10 +534,14 @@ cmd_verify_any() {
     attempted=1
     ( EXCHANGE="$exchange"; cmd_verify "$slice" ) || rc=$?
     archive_attempt "$exchange"
+    elapsed=$((SECONDS - started))
     if ((rc == 0)); then
+      record_attempt "$exchange" verified "$elapsed" "trade entered and closed, 0 errors"
       echo "PASS: live loop verified on $exchange"
       return 0
     fi
+    record_attempt "$exchange" verify-failed "$elapsed" \
+      "probe ok, gate failed (no closed trade or logged error)"
     echo "fallthrough: $exchange failed verify, trying next candidate" >&2
     failed+=("$exchange: verify")
   done
@@ -618,7 +674,7 @@ SECONDS_ARG=""
 for arg in "$@"; do
   case "$arg" in
     --force-entry) FORCE_ENTRY=1 ;;
-    start | status | logs | stop | reset | run | verify | verify-any | self-test) COMMAND="$arg" ;;
+    start | status | logs | stop | reset | run | verify | verify-any | summary | self-test) COMMAND="$arg" ;;
     '' | *[!0-9]*) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
     *) SECONDS_ARG="$arg" ;;
   esac
@@ -633,6 +689,7 @@ case "$COMMAND" in
   run) cmd_run "${SECONDS_ARG:-120}" ;;
   verify) cmd_verify "${SECONDS_ARG:-90}" ;;
   verify-any) cmd_verify_any "${SECONDS_ARG:-120}" ;;
+  summary) cmd_summary ;;
   self-test) cmd_self_test ;;
   *) usage; exit 2 ;;
 esac

@@ -78,6 +78,7 @@ bash scripts/freqtrade-dryrun.sh logs        # follow the log
 bash scripts/freqtrade-dryrun.sh stop        # graceful SIGINT, escalates to SIGTERM
 bash scripts/freqtrade-dryrun.sh run 120     # start, watch for N seconds, report, stop
 bash scripts/freqtrade-dryrun.sh reset       # stop + wipe sqlite DB and log
+bash scripts/freqtrade-dryrun.sh summary     # markdown table of the last verify-any
 bash scripts/freqtrade-dryrun.sh self-test   # gate self-test: no engine, no network
 ```
 
@@ -144,6 +145,11 @@ Harness details worth knowing:
   share (and `cmd_reset` truncates) one live log — without the archive a red run would
   keep only the last venue's evidence. Venues skipped by the probe get a one-line note
   instead of a log. The directory is cleared at the start of each `verify-any`.
+- The same directory holds `results.tsv`, one line per candidate (`venue`, outcome,
+  seconds, detail) with outcomes `verified`, `verify-failed`, `probe-skipped` and
+  `budget-skipped`. `summary` renders it as Markdown naming the venue that verified;
+  the workflow appends that to `$GITHUB_STEP_SUMMARY`, so a green run is auditable
+  from the run page without opening the artifact.
 - `run` and `verify` (so every `verify-any` candidate) install an `EXIT`/`INT`/`TERM`
   trap that stops the bot. A cancelled CI job or a Ctrl-C therefore cannot leave a
   detached `setsid` process holding the sqlite lock for the next run to trip over;
@@ -193,6 +199,9 @@ shell must expand `$$`/`$1`/`$@` itself.
 6. uploads the live log and `var/freqtrade-dryrun/logs/attempts/` as an artifact,
    always — one archived log (or probe-skip note) per candidate, so a red run explains
    every venue it rejected rather than only the one that ran last
+7. writes a step summary (`if: always()`), regardless of how the gate exited: which
+   venue verified (or that none did), then a row per candidate with its outcome,
+   seconds spent and why it ended — the run page alone answers "what actually ran?"
 
 `verify-primary-venue`: the same install and `verify-any 120` with `EXCHANGE=okx`,
 which pins the candidate list to the one venue and disables fall-through, plus its own
@@ -207,6 +216,8 @@ candidate ever reached the gate because every venue was rejected by the ccxt pro
 bad budget — fails the job, so a genuine primary-venue regression turns the run red
 instead of hiding behind a green fallback. There is no `continue-on-error` on the job:
 a blanket tolerance would have swallowed exactly the failure this job exists to catch.
+It also writes its own step summary, so the OKX row shows whether the venue verified
+or merely warned as probe-blocked.
 
 GitHub runners are US-hosted and venues geo-block US IPs (Binance answers 451 from
 this host), so CI must not hardcode one exchange. The repo variable
