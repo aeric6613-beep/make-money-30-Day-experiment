@@ -20,7 +20,8 @@
 # --force-entry may be added to start/run to use the forced-entry strategy.
 #
 # Exit codes: 0 healthy; 1 startup failure, early exit, logged error or missing
-# trade (verify); 2 bad usage.
+# trade (verify); 2 bad usage; 3 verify-any where every candidate was rejected by
+# the ccxt probe, so the gate never ran (geo-block or outage, not a regression).
 #
 # Env overrides: EXCHANGE PAIR TIMEFRAME STAKE_AMOUNT DRY_RUN_WALLET MAX_OPEN_TRADES
 #                READY_TIMEOUT FORCE_ENTRY CANDIDATES VERIFY_ANY_BUDGET
@@ -248,9 +249,18 @@ stop_if_running() {
   cmd_stop >/dev/null 2>&1 || true
 }
 
+# EXIT handler for begin_stop_guard: stop the bot, keep this shell's own exit status.
+# A function rather than an inline trap body, because a status captured inside one
+# trap string is not visible to shellcheck (and reads like a stale global).
+on_exit_stop() {
+  local rc=$?
+  stop_if_running
+  exit "$rc"
+}
+
 begin_stop_guard() {
   STOP_ON_EXIT=1
-  trap 'guard_rc=$?; stop_if_running; exit $guard_rc' EXIT
+  trap on_exit_stop EXIT
   # Stop directly here: the guard flag exists for the EXIT path, so clearing it
   # before calling the guarded helper would make the signal a no-op and leave the
   # bot running until the shell is gone.
@@ -271,6 +281,8 @@ cmd_start() {
   # setsid detaches the bot from this shell's process group; the child writes its
   # own PID so the pidfile is correct even if setsid forks.
   set -m
+  # The child shell evaluates its own $$/$1/$@, so single quotes are deliberate.
+  # shellcheck disable=SC2016
   setsid bash -c 'echo $$ > "$1"; shift; exec "$@"' _ "$PIDFILE" \
     "$FT" trade \
       --userdir "$USERDIR" \
@@ -433,6 +445,7 @@ cmd_verify_any() {
   local exchange slice
   local failed=()
   local unspent=()
+  local attempted=0
   echo "verify-any: ${budget}s budget for [${candidates// /, }], ${secs}s per candidate"
   # Fresh attempt logs per invocation, so an artifact never mixes venues from an
   # earlier local run.
@@ -456,6 +469,7 @@ cmd_verify_any() {
       continue
     fi
     local rc=0
+    attempted=1
     ( EXCHANGE="$exchange"; cmd_verify "$slice" ) || rc=$?
     archive_attempt "$exchange"
     if ((rc == 0)); then
@@ -465,6 +479,15 @@ cmd_verify_any() {
     echo "fallthrough: $exchange failed verify, trying next candidate" >&2
     failed+=("$exchange: verify")
   done
+
+  # Nothing reached the gate: every venue was rejected by the ccxt probe. That is an
+  # environment limit (US geo-block, venue outage), not a regression in the harness or
+  # the engine, so it gets its own exit code and CI can keep it non-blocking while a
+  # verify failure stays red.
+  if ((attempted == 0 && ${#unspent[@]} == 0)); then
+    echo "SKIP: the verify gate never ran; every candidate was rejected by the ccxt probe (${failed[*]:-})" >&2
+    return 3
+  fi
 
   local summary="${failed[*]:-}"
   [[ -n "$summary" ]] || summary="no candidate attempted"

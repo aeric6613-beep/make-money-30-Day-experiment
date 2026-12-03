@@ -29,6 +29,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  shellcheck:
+    name: shellcheck harness scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fast and static: catches the quoting and unbound-variable mistakes that make a
+      # gate silently weaker long before the 15-minute live run would notice.
+      - name: ShellCheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y shellcheck
+          fi
+          shellcheck --version
+          # The harness scripts only. scripts/publish-registry.sh and the one-off
+          # submission helpers are legacy and outside this gate.
+          shellcheck -x \
+            scripts/fetch-freqtrade.sh \
+            scripts/freqtrade-dryrun.sh \
+            scripts/freqtrade-pick-exchange.sh \
+            scripts/freqtrade-smoke-test.sh
+
   verify-live-loop:
     name: freqtrade live loop (dry-run)
     runs-on: ubuntu-latest
@@ -95,14 +119,14 @@ jobs:
   # The job above proves *a* live loop runs. That means a regression on the primary
   # venue — OKX, the harness default and what local runs use — can pass CI on a
   # fallback venue while every real dry run is broken. This job pins OKX with
-  # fall-through disabled and is deliberately non-blocking: it reports the primary
-  # venue in its own red row, but a US geo-block or an OKX outage does not hold every
-  # PR red when the fallback job already proved the engine works.
+  # fall-through disabled, and is red only for a real failure: a verify failure (okx
+  # probed fine but could not enter and close a trade, or logged errors) fails the
+  # run, while a ccxt probe rejection — a US geo-block on the runner — is reported as
+  # a warning because the environment, not the code, is at fault.
   verify-primary-venue:
-    name: freqtrade live loop on okx (dry-run, non-blocking)
+    name: freqtrade live loop on okx (dry-run, primary venue)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -122,15 +146,26 @@ jobs:
       - name: Materialise vendored engine and venv
         run: bash scripts/fetch-freqtrade.sh --install
 
-      # EXCHANGE=okx makes verify-any a single-candidate run: a probe or verify
-      # failure here is a real failure, never a fall-through.
+      # EXCHANGE=okx makes verify-any a single-candidate run: there is no fall-through,
+      # so the exit code says which stage failed. 3 means the ccxt probe rejected OKX,
+      # i.e. the gate never ran (runner geo-block/outage) and only a warning is due;
+      # every other non-zero code means the loop really failed and must fail the run.
       - name: Verify live loop on the primary venue
         env:
           EXCHANGE: okx
           PAIR: ${{ vars.FREQTRADE_DRYRUN_PAIR || 'BTC/USDT' }}
           TIMEFRAME: "5m"
           VERIFY_ANY_BUDGET: "480"
-        run: bash scripts/freqtrade-dryrun.sh verify-any 120
+        run: |
+          set +e
+          bash scripts/freqtrade-dryrun.sh verify-any 120
+          rc=$?
+          set -e
+          if [ "$rc" -eq 3 ]; then
+            echo "::warning title=OKX probe blocked::OKX was rejected by the ccxt probe on this runner, so the primary-venue gate did not run (geo-block or outage, not a regression)."
+            exit 0
+          fi
+          exit "$rc"
 
       - name: Upload harness log
         if: always()

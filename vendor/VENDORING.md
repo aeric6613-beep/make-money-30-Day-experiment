@@ -124,6 +124,11 @@ Harness details worth knowing:
   visibly prove liveness. `process_throttle_secs` stays at 5s.
 - Env overrides: `EXCHANGE PAIR TIMEFRAME STAKE_AMOUNT DRY_RUN_WALLET
   MAX_OPEN_TRADES READY_TIMEOUT VERIFY_ANY_BUDGET`.
+- `verify-any` exits 3 when it never reached the gate at all: every candidate was
+  rejected by the ccxt probe. That separates "this host cannot see the venue" from
+  "the loop is broken", which is what lets the OKX CI job stay non-blocking for a
+  geo-block while a verify failure still fails the run. A budget-truncated run exits
+  1, because the harness, not the environment, stopped it.
 - `verify-any` runs under one wall clock for all candidates: `VERIFY_ANY_BUDGET`
   (default 720s). Each candidate gets `min(secs, time left)`, and once fewer than
   `MIN_VERIFY_SLICE` (default 30s) remain no further attempt is started — the
@@ -154,6 +159,14 @@ Harness details worth knowing:
 `.github/workflows/dryrun-verify.yml` runs the gate on pull requests and pushes that
 touch the harness, the pin, or the vendoring docs (plus manual dispatch):
 
+`shellcheck` (runs in seconds): `shellcheck -x` over the four harness scripts
+(`fetch-freqtrade.sh`, `freqtrade-dryrun.sh`, `freqtrade-pick-exchange.sh`,
+`freqtrade-smoke-test.sh`). Legacy `scripts/publish-registry.sh` and the one-off
+submission helpers are excluded on purpose — they predate this gate and one of them
+still `cd`s into another machine's home. The harness has no suppressions except one
+`SC2016` on the intentional single-quoted `setsid bash -c` payload, where the child
+shell must expand `$$`/`$1`/`$@` itself.
+
 `verify-live-loop` (the required job):
 
 1. `scripts/freqtrade-dryrun.sh self-test` first, before anything is installed: it
@@ -176,15 +189,19 @@ touch the harness, the pin, or the vendoring docs (plus manual dispatch):
    always — one archived log (or probe-skip note) per candidate, so a red run explains
    every venue it rejected rather than only the one that ran last
 
-`verify-primary-venue` (non-blocking, `continue-on-error: true`): the same install and
-`verify-any 120` with `EXCHANGE=okx`, which pins the candidate list to the one venue
-and disables fall-through, plus its own `freqtrade-dryrun-log-okx` artifact. The job
-above only proves that *some* venue works, so without this one a regression that
-breaks OKX — the harness default and what local runs use — would go unnoticed as long
-as a fallback venue still passed. It is non-blocking on purpose: a US geo-block or an
-OKX outage reports as a red/warning row, not as a failing PR, because the fallback job
-already proves the engine itself still works. Read that row before trusting a green
-run.
+`verify-primary-venue`: the same install and `verify-any 120` with `EXCHANGE=okx`,
+which pins the candidate list to the one venue and disables fall-through, plus its own
+`freqtrade-dryrun-log-okx` artifact. The job above only proves that *some* venue
+works, so without this one a regression that breaks OKX — the harness default and what
+local runs use — would go unnoticed as long as a fallback venue still passed.
+
+It is stage-aware rather than blanket non-blocking. `verify-any` exits 3 only when no
+candidate ever reached the gate because every venue was rejected by the ccxt probe
+(geo-block or outage); the workflow turns that one code into a `::warning` and exits
+0. Any other non-zero code — probe fine but no closed trade, an ` - ERROR - ` line, a
+bad budget — fails the job, so a genuine primary-venue regression turns the run red
+instead of hiding behind a green fallback. There is no `continue-on-error` on the job:
+a blanket tolerance would have swallowed exactly the failure this job exists to catch.
 
 GitHub runners are US-hosted and venues geo-block US IPs (Binance answers 451 from
 this host), so CI must not hardcode one exchange. The repo variable
