@@ -32,6 +32,9 @@ jobs:
   verify-live-loop:
     name: freqtrade live loop (dry-run)
     runs-on: ubuntu-latest
+    # Budget + install must finish inside this. verify-any enforces its own 12-minute
+    # wall clock (VERIFY_ANY_BUDGET below) so a stalling runner exits with a verdict
+    # instead of being killed here.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +73,10 @@ jobs:
           # Empty by default; setting it pins CI to one venue and disables fallback.
           EXCHANGE: ${{ vars.FREQTRADE_DRYRUN_EXCHANGE }}
           TIMEFRAME: "5m"
+          # All six candidates at 120s each would be 12 minutes; the budget makes a
+          # slow runner fail here with "budget exhausted before <venue>" instead of
+          # disappearing into the 20-minute job timeout.
+          VERIFY_ANY_BUDGET: "720"
         run: bash scripts/freqtrade-dryrun.sh verify-any 120
 
       - name: Upload harness log
@@ -79,6 +86,57 @@ jobs:
           name: freqtrade-dryrun-log
           # Every candidate's log, not just the venue that ran last: a red run has
           # to explain each venue it rejected, including the probe skips.
+          path: |
+            var/freqtrade-dryrun/logs/dryrun.log
+            var/freqtrade-dryrun/logs/attempts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The job above proves *a* live loop runs. That means a regression on the primary
+  # venue — OKX, the harness default and what local runs use — can pass CI on a
+  # fallback venue while every real dry run is broken. This job pins OKX with
+  # fall-through disabled and is deliberately non-blocking: it reports the primary
+  # venue in its own red row, but a US geo-block or an OKX outage does not hold every
+  # PR red when the fallback job already proved the engine works.
+  verify-primary-venue:
+    name: freqtrade live loop on okx (dry-run, non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py312-${{ hashFiles('vendor/freqtrade.pin') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py312-
+
+      - name: Materialise vendored engine and venv
+        run: bash scripts/fetch-freqtrade.sh --install
+
+      # EXCHANGE=okx makes verify-any a single-candidate run: a probe or verify
+      # failure here is a real failure, never a fall-through.
+      - name: Verify live loop on the primary venue
+        env:
+          EXCHANGE: okx
+          PAIR: ${{ vars.FREQTRADE_DRYRUN_PAIR || 'BTC/USDT' }}
+          TIMEFRAME: "5m"
+          VERIFY_ANY_BUDGET: "480"
+        run: bash scripts/freqtrade-dryrun.sh verify-any 120
+
+      - name: Upload harness log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: freqtrade-dryrun-log-okx
           path: |
             var/freqtrade-dryrun/logs/dryrun.log
             var/freqtrade-dryrun/logs/attempts/

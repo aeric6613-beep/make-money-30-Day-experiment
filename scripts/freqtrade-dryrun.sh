@@ -23,7 +23,7 @@
 # trade (verify); 2 bad usage.
 #
 # Env overrides: EXCHANGE PAIR TIMEFRAME STAKE_AMOUNT DRY_RUN_WALLET MAX_OPEN_TRADES
-#                READY_TIMEOUT FORCE_ENTRY CANDIDATES
+#                READY_TIMEOUT FORCE_ENTRY CANDIDATES VERIFY_ANY_BUDGET
 #
 # Prerequisites: bash scripts/fetch-freqtrade.sh --install
 set -euo pipefail
@@ -47,6 +47,14 @@ DRY_RUN_WALLET="${DRY_RUN_WALLET:-1000}"
 MAX_OPEN_TRADES="${MAX_OPEN_TRADES:-3}"
 READY_TIMEOUT="${READY_TIMEOUT:-90}"
 FORCE_ENTRY="${FORCE_ENTRY:-0}"
+# Whole-invocation wall-clock allowance for verify-any, all candidates together. A
+# slow or stalling runner then fails on our own terms with a message that names the
+# venues it never reached, instead of being killed at the CI job timeout with no
+# useful verdict.
+VERIFY_ANY_BUDGET="${VERIFY_ANY_BUDGET:-720}"
+# Never start an attempt with less wall clock than this left: a truncated verify
+# just reports a misleading entry/exit failure.
+MIN_VERIFY_SLICE="${MIN_VERIFY_SLICE:-30}"
 STOP_ON_EXIT=0
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -205,6 +213,17 @@ verify_verdict() {
     return 1
   fi
   echo "PASS: $closed simulated trade(s) entered and closed in sqlite -> $detail"
+  return 0
+}
+
+# How long a single candidate may run: the per-candidate cap, clamped to whatever is
+# left of the verify-any budget. Non-zero return means the budget cannot fit another
+# attempt, so the caller fails deterministically rather than starting one.
+budget_slice() {
+  local deadline="$1" cap="$2" min_slice="$3" remaining
+  remaining=$((deadline - SECONDS))
+  ((remaining >= min_slice)) || return 1
+  if ((remaining < cap)); then echo "$remaining"; else echo "$cap"; fi
   return 0
 }
 
@@ -404,13 +423,30 @@ cmd_verify_any() {
     candidates="$EXCHANGE_ENV"
   fi
 
-  local exchange
+  [[ "$VERIFY_ANY_BUDGET" =~ ^[0-9]+$ ]] ||
+    die "VERIFY_ANY_BUDGET must be a whole number of seconds (got '$VERIFY_ANY_BUDGET')"
+  [[ "$MIN_VERIFY_SLICE" =~ ^[0-9]+$ ]] ||
+    die "MIN_VERIFY_SLICE must be a whole number of seconds (got '$MIN_VERIFY_SLICE')"
+
+  local budget="$VERIFY_ANY_BUDGET"
+  local deadline=$((SECONDS + budget))
+  local exchange slice
   local failed=()
+  local unspent=()
+  echo "verify-any: ${budget}s budget for [${candidates// /, }], ${secs}s per candidate"
   # Fresh attempt logs per invocation, so an artifact never mixes venues from an
   # earlier local run.
   rm -f "$ATTEMPTS"/*.log
   for exchange in $candidates; do
-    echo "=== verify-any: $exchange ==="
+    # The probe below is not free either, so the slice is taken only after checking
+    # that enough of the budget is left to make an attempt worth starting.
+    if ! slice="$(budget_slice "$deadline" "$secs" "$MIN_VERIFY_SLICE")"; then
+      echo "budget: ${budget}s spent before $exchange; not starting another attempt" >&2
+      archive_attempt "$exchange" "skipped: verify-any ${budget}s time budget exhausted"
+      unspent+=("$exchange")
+      continue
+    fi
+    echo "=== verify-any: $exchange (${slice}s) ==="
     # Cheap gate first, same ccxt the engine uses: skips geo-blocked venues in
     # seconds instead of burning a full verify timeout on a dead endpoint.
     if ! PAIR="$PAIR" EXCHANGE="$exchange" bash "$ROOT/scripts/freqtrade-pick-exchange.sh" > /dev/null; then
@@ -420,7 +456,7 @@ cmd_verify_any() {
       continue
     fi
     local rc=0
-    ( EXCHANGE="$exchange"; cmd_verify "$secs" ) || rc=$?
+    ( EXCHANGE="$exchange"; cmd_verify "$slice" ) || rc=$?
     archive_attempt "$exchange"
     if ((rc == 0)); then
       echo "PASS: live loop verified on $exchange"
@@ -430,7 +466,12 @@ cmd_verify_any() {
     failed+=("$exchange: verify")
   done
 
-  echo "FAIL: live loop did not verify on any candidate (${failed[*]:-no candidates})" >&2
+  local summary="${failed[*]:-}"
+  [[ -n "$summary" ]] || summary="no candidate attempted"
+  if ((${#unspent[@]})); then
+    summary+=" | not reached in ${budget}s budget: ${unspent[*]}"
+  fi
+  echo "FAIL: live loop did not verify on any candidate ($summary)" >&2
   return 1
 }
 
@@ -493,7 +534,26 @@ cmd_self_test() {
     return 1
   fi
 
-  echo "PASS: self-test (closed trade passes; injected ERROR and missing trade fail)"
+  # 5. the global budget caps a candidate, shrinks to the time left, and refuses an
+  # attempt it cannot fit (the deterministic exit the CI job timeout cannot give us)
+  out="$(budget_slice $((SECONDS + 1000)) 120 30)" ||
+    { echo "FAIL: self-test budget refused a candidate with plenty of time left" >&2; return 1; }
+  if [[ "$out" != "120" ]]; then
+    echo "FAIL: self-test budget did not cap a candidate at 120s (got '$out')" >&2
+    return 1
+  fi
+  out="$(budget_slice $((SECONDS + 45)) 120 30)" ||
+    { echo "FAIL: self-test budget refused a candidate with 45s left" >&2; return 1; }
+  if [[ ! "$out" =~ ^[0-9]+$ ]] || ((out > 45 || out < 40)); then
+    echo "FAIL: self-test budget did not clamp to the time left (got '$out')" >&2
+    return 1
+  fi
+  if out="$(budget_slice $((SECONDS - 1)) 120 30)"; then
+    echo "FAIL: self-test budget allowed an attempt with no time left (got '$out')" >&2
+    return 1
+  fi
+
+  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade and an exhausted budget fail)"
   return 0
 }
 

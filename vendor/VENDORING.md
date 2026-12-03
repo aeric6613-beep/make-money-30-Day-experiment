@@ -123,7 +123,14 @@ Harness details worth knowing:
 - `internals.heartbeat_interval` defaults to 60s; the harness sets 10s so short runs
   visibly prove liveness. `process_throttle_secs` stays at 5s.
 - Env overrides: `EXCHANGE PAIR TIMEFRAME STAKE_AMOUNT DRY_RUN_WALLET
-  MAX_OPEN_TRADES READY_TIMEOUT`.
+  MAX_OPEN_TRADES READY_TIMEOUT VERIFY_ANY_BUDGET`.
+- `verify-any` runs under one wall clock for all candidates: `VERIFY_ANY_BUDGET`
+  (default 720s). Each candidate gets `min(secs, time left)`, and once fewer than
+  `MIN_VERIFY_SLICE` (default 30s) remain no further attempt is started — the
+  remaining venues are archived as `skipped: verify-any <n>s time budget exhausted`
+  and the run exits 1 with `not reached in <n>s budget: ...`. A slow runner therefore
+  reports which venues it never tried, instead of being killed at the CI job timeout
+  with no verdict.
 - Signals depend on candle closes; a 45s window may legitimately show zero entries.
   Use `reset` between experiments so simulated trades and wallet history do not carry
   over. This is still not a profitability test.
@@ -147,6 +154,8 @@ Harness details worth knowing:
 `.github/workflows/dryrun-verify.yml` runs the gate on pull requests and pushes that
 touch the harness, the pin, or the vendoring docs (plus manual dispatch):
 
+`verify-live-loop` (the required job):
+
 1. `scripts/freqtrade-dryrun.sh self-test` first, before anything is installed: it
    proves the error matcher still fails on an injected ` - ERROR - ` line, so a broken
    pattern cannot silently turn the gate into a rubber stamp
@@ -160,9 +169,22 @@ touch the harness, the pin, or the vendoring docs (plus manual dispatch):
 4. probe failures (US geo-block) and verify failures (freqtrade-level rejection,
    transient outage) both fall through to the next candidate; the job goes red only
    when every candidate fails, and the failure names the stage for each one
-5. uploads the live log and `var/freqtrade-dryrun/logs/attempts/` as an artifact,
+5. the whole walk runs under `VERIFY_ANY_BUDGET=720` (12 minutes), so a runner that is
+   slow or stuck exits 1 with the venues it never reached instead of dying at the
+   20-minute `timeout-minutes`
+6. uploads the live log and `var/freqtrade-dryrun/logs/attempts/` as an artifact,
    always — one archived log (or probe-skip note) per candidate, so a red run explains
    every venue it rejected rather than only the one that ran last
+
+`verify-primary-venue` (non-blocking, `continue-on-error: true`): the same install and
+`verify-any 120` with `EXCHANGE=okx`, which pins the candidate list to the one venue
+and disables fall-through, plus its own `freqtrade-dryrun-log-okx` artifact. The job
+above only proves that *some* venue works, so without this one a regression that
+breaks OKX — the harness default and what local runs use — would go unnoticed as long
+as a fallback venue still passed. It is non-blocking on purpose: a US geo-block or an
+OKX outage reports as a red/warning row, not as a failing PR, because the fallback job
+already proves the engine itself still works. Read that row before trusting a green
+run.
 
 GitHub runners are US-hosted and venues geo-block US IPs (Binance answers 451 from
 this host), so CI must not hardcode one exchange. The repo variable
