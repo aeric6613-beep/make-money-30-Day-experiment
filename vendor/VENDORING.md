@@ -98,6 +98,8 @@ the process dies early. Both commands print the captured error count.
 `scripts/strategies/RoiExitStrategy.py`, which never sets an exit signal, and requires
 `exit_reason=roi`. So a closed row is not enough — a regression that stops freqtrade's
 ROI rule from closing a trade fails the gate instead of hiding behind the forced exit.
+ROI is the only normal exit path that can be gated this way; see the stop-loss note
+below for why the stop-loss path cannot be made deterministic on live data.
 
 All harness orders use market order types, so dry-run fills happen immediately instead
 of waiting for a limit price to cross. Freqtrade rejects market orders unless both
@@ -151,6 +153,21 @@ Harness details worth knowing:
   threshold would turn the CI gate into a coin flip. It still exercises the real path
   (ROI bookkeeping, exit scheduling, market exit order), unlike a stop-loss test which
   needs a 10% move.
+- Stop-loss exits are deliberately **not** part of the gate: against live public data
+  they cannot be made deterministic, so ROI is the only normal exit path the gate can
+  prove. The engine always places the stop on the losing side of the price —
+  `Trade.adjust_stop_loss()` computes `current_price * (1 - abs(stoploss / leverage))`
+  rounded up to a tick for a long, a `custom_stoploss` value goes through the same
+  `abs()` formula (and a `0.0` return is dropped by the truthiness check in
+  `ft_stoploss_adjust()`), and `ft_stoploss_reached()` only fires when
+  `trade.stop_loss >= current_rate`. No strategy or config can put the stop at or above
+  the entry price, so the exit can only happen once the market trades through the stop.
+  Measured on this host with `stoploss = -0.0002` (0.02%), `minimal_roi` unreachable and
+  no exit signal: three 40s runs produced `exit_reason=stop_loss` twice and a
+  still-open trade once. Same config, same venue, same window, different outcome — a
+  stop-loss gate would be flaky rather than red when the exit is broken. Proving it
+  needs fixed candles (a backtest), which is a different harness and not what the live
+  verify gate checks.
 - `verify-any` requires both gates from the venue it selects: forced entry/exit first,
   then the ROI gate on that same venue. It does not fall through after an ROI failure,
   because the forced run already proved the venue works — a failure there is engine or
