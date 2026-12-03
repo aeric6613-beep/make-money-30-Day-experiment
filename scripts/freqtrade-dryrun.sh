@@ -10,6 +10,7 @@
 #   bash scripts/freqtrade-dryrun.sh verify [secs]  # forced entry, assert sqlite row (gate)
 #   bash scripts/freqtrade-dryrun.sh verify-exit [secs]  # same gate, but closed by the ROI exit
 #   bash scripts/freqtrade-dryrun.sh verify-any [secs]  # verify, falling through candidates
+#   bash scripts/freqtrade-dryrun.sh verify-stoploss  # offline backtest: fixed candles must hit the stop
 #   bash scripts/freqtrade-dryrun.sh summary        # markdown: how the last verify-any went
 #   bash scripts/freqtrade-dryrun.sh self-test      # fast gate self-test (no engine, no network)
 #   bash scripts/freqtrade-dryrun.sh start          # background (setsid, survives the shell)
@@ -22,6 +23,11 @@
 # `verify` closes the trade with an exit signal; `verify-exit` (and verify-any, after
 # its forced gate passes) closes it through freqtrade's own ROI rule instead, so a
 # broken normal exit cannot hide behind the forced-exit path.
+#
+# `verify-stoploss` is the offline counterpart and is deliberately separate from the
+# live gate: it backtests StopLossExitStrategy over a committed candle fixture, where
+# the adverse move is guaranteed, so the stop-loss exit is deterministic instead of
+# waiting for live prices to trade through the stop (they are not guaranteed to).
 #
 # --force-entry may be added to start/run to use the forced-entry strategy.
 #
@@ -45,6 +51,19 @@ LOG="$USERDIR/logs/dryrun.log"
 DB="$USERDIR/tradesv3.dryrun.sqlite"
 ATTEMPTS="$USERDIR/logs/attempts"
 RESULTS="$ATTEMPTS/results.tsv"
+
+# Offline stop-loss gate: a backtest over committed candles, no live data and no bot
+# loop. Kept in its own scratch dir so it can never touch the live harness state.
+BT_USERDIR="$ROOT/var/freqtrade-backtest"
+BT_CONFIG="$BT_USERDIR/config_backtest.json"
+BT_LOG="$BT_USERDIR/logs/backtest.log"
+BT_RESULTS="$BT_USERDIR/backtest_results"
+BT_STRATEGY="StopLossExitStrategy"
+BT_FIXTURE="$ROOT/scripts/backtest-fixtures/btc_usdt_5m.json"
+BT_TIMERANGE="20240101-20240102"
+# Market metadata still comes from ccxt even when every candle is local, so a
+# geo-blocked venue is retried rather than mistaken for a stop-loss regression.
+BT_VENUES="${BT_VENUES:-okx kraken coinbase}"
 
 EXCHANGE_ENV="${EXCHANGE:-}"
 EXCHANGE="${EXCHANGE:-okx}"
@@ -652,6 +671,142 @@ cmd_verify_any() {
   return 1
 }
 
+# Backtest setup for the offline stop-loss gate. The fixture is the market: freqtrade's
+# json handler reads positional rows [date_ms, open, high, low, close, volume] from
+# data/<exchange>/<pair>-<timeframe>.json, so the file is copied under the venue whose
+# market metadata the engine loads.
+write_backtest_setup() {
+  local venue="$1"
+  mkdir -p "$BT_USERDIR/logs" "$BT_USERDIR/strategies" "$BT_USERDIR/data/$venue"
+  cp -f "$ROOT/scripts/strategies/$BT_STRATEGY.py" "$BT_USERDIR/strategies/$BT_STRATEGY.py"
+  cp -f "$BT_FIXTURE" "$BT_USERDIR/data/$venue/BTC_USDT-5m.json"
+  cat > "$BT_CONFIG" <<JSON
+{
+  "bot_name": "freqtrade-stoploss-backtest",
+  "max_open_trades": 1,
+  "stake_currency": "USDT",
+  "stake_amount": 100,
+  "dry_run": true,
+  "dry_run_wallet": 1000,
+  "timeframe": "5m",
+  "process_only_new_candles": false,
+  "exchange": {
+    "name": "$venue",
+    "key": "",
+    "secret": "",
+    "pair_whitelist": ["BTC/USDT"],
+    "pair_blacklist": []
+  },
+  "pairlists": [{ "method": "StaticPairList" }],
+  "entry_pricing": { "price_side": "same", "use_order_book": false },
+  "exit_pricing": { "price_side": "same", "use_order_book": false },
+  "dataformat_ohlcv": "json",
+  "internals": { "process_throttle_secs": 5 }
+}
+JSON
+}
+
+# Offline stop-loss verdict. Pure, so self-test can pin it without the engine: one
+# trade, closed by the stop, at roughly the fixture's stop distance (a break-even or
+# profitable "stop_loss" row would mean the stop was placed on the wrong side), and a
+# log with no error lines.
+stoploss_verdict() {
+  local trades="$1" reasons="$2" profit="$3" log="$4" errors
+  if [[ "$trades" != "1" ]]; then
+    echo "FAIL: backtest produced ${trades:-no} trade(s), expected exactly 1" >&2
+    return 1
+  fi
+  if [[ "$reasons" != "stop_loss" ]]; then
+    echo "FAIL: backtest exit reason(s) '${reasons:-none}', expected 'stop_loss'" >&2
+    echo "      (the fixture drops through the stop, so any other exit means the stop-loss path is broken)" >&2
+    return 1
+  fi
+  errors="$(error_count "$log")"
+  if ((errors > 0)); then
+    echo "FAIL: $errors error line(s) in $log" >&2
+    grep -E ' - ERROR - |Traceback' "$log" | tail -n 5 >&2 || true
+    return 1
+  fi
+  if ! awk -v p="$profit" 'BEGIN { exit !(p <= -1.5 && p >= -3.0) }'; then
+    echo "FAIL: stop-loss trade closed at ${profit}% (expected about -2%, the fixture's stop distance)" >&2
+    return 1
+  fi
+  echo "PASS: backtest opened 1 trade and closed it via stop_loss at ${profit}% (fixed candles, no live data)"
+  return 0
+}
+
+# Deterministic stop-loss coverage, kept out of the live gate on purpose: every candle
+# comes from the committed fixture, so the stop is hit by construction instead of by a
+# real adverse move (live data cannot guarantee one). It still exercises the engine
+# path a live stop-loss would: adjust_stop_loss -> ft_stoploss_reached ->
+# ExitType.STOP_LOSS -> closed row in the exported summary.
+cmd_verify_stoploss() {
+  require_engine
+  local venue rc=0 unavailable=""
+  for venue in $BT_VENUES; do
+    write_backtest_setup "$venue"
+    rm -rf "$BT_RESULTS"
+    : > "$BT_LOG"
+    rc=0
+    "$FT" backtesting \
+      --userdir "$BT_USERDIR" \
+      --config "$BT_CONFIG" \
+      --strategy "$BT_STRATEGY" \
+      --strategy-path "$BT_USERDIR/strategies" \
+      --timerange "$BT_TIMERANGE" \
+      --cache none \
+      >> "$BT_LOG" 2>&1 || rc=$?
+    ((rc == 0)) && break
+    # The engine loads venue market metadata (pair precision) even for a backtest, so
+    # a geo-blocked venue is an environment problem, not a stop-loss failure.
+    if grep -q "Could not load markets" "$BT_LOG"; then
+      echo "note: $venue could not serve market metadata; trying the next venue" >&2
+      unavailable+=" $venue"
+      continue
+    fi
+    echo "FAIL: backtest failed on $venue (exit $rc); last log lines:" >&2
+    tail -n 20 "$BT_LOG" >&2
+    return 1
+  done
+  if ((rc != 0)); then
+    echo "SKIP: no venue served market metadata, so the offline stop-loss gate never ran (${unavailable# })" >&2
+    return 3
+  fi
+
+  local out trades reasons profit
+  out="$("$FT_PY" - "$BT_RESULTS" "$BT_STRATEGY" <<'PY'
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+results = Path(sys.argv[1])
+strategy = sys.argv[2]
+latest = json.loads((results / ".last_result.json").read_text())["latest_backtest"]
+with zipfile.ZipFile(results / latest) as archive:
+    name = next(
+        n for n in archive.namelist() if n.endswith(".json") and not n.endswith("_config.json")
+    )
+    result = json.loads(archive.read(name))
+summary = result["strategy"][strategy]
+rows = [r for r in summary.get("exit_reason_summary", []) if r["key"] != "TOTAL"]
+total = summary["total_trades"]
+reasons = ",".join(r["key"] for r in rows) if rows else "none"
+profit = sum(r["profit_mean_pct"] * r["trades"] for r in rows) / total if total else 0.0
+print(total)
+print(reasons)
+print(f"{profit:.2f}")
+PY
+)" || {
+    echo "FAIL: could not read the backtest export in $BT_RESULTS" >&2
+    return 1
+  }
+  trades="$(sed -n '1p' <<<"$out")"
+  reasons="$(sed -n '2p' <<<"$out")"
+  profit="$(sed -n '3p' <<<"$out")"
+  stoploss_verdict "$trades" "$reasons" "$profit" "$BT_LOG"
+}
+
 # Fast gate self-test: no engine, no network, no exchange. Proves the verdict that
 # guards CI still fails on an injected ` - ERROR - ` line and still passes a closed
 # trade, so a broken pattern or a refactor cannot quietly turn the gate into a
@@ -771,7 +926,35 @@ cmd_self_test() {
     *) echo "FAIL: self-test exit-path failure did not name both reasons: $out" >&2; return 1 ;;
   esac
 
-  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits and wrong exit path fail)"
+  # 8. the offline stop-loss verdict: one trade closed by stop_loss at a loss passes;
+  # a different exit path, a missing trade or a break-even "stop" fails (the last one
+  # would mean the stop sat on the winning side of the price and only pretend-tested).
+  rc=0; out="$(stoploss_verdict 1 stop_loss -2.29 "$log" 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    echo "FAIL: self-test rejected a single stop_loss trade at -2.29%: $out" >&2
+    return 1
+  fi
+  rc=0; out="$(stoploss_verdict 1 roi -2.29 "$log" 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test stop-loss gate passed a trade that exited via ROI" >&2
+    return 1
+  fi
+  case "$out" in
+    *"expected 'stop_loss'"*) ;;
+    *) echo "FAIL: self-test stop-loss failure did not name the expected path: $out" >&2; return 1 ;;
+  esac
+  rc=0; out="$(stoploss_verdict 0 none 0.00 "$log" 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test stop-loss gate passed a backtest with no trade" >&2
+    return 1
+  fi
+  rc=0; out="$(stoploss_verdict 1 stop_loss -0.05 "$log" 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test stop-loss gate passed a break-even stop (stop on the wrong side)" >&2
+    return 1
+  fi
+
+  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits, wrong exit path and a wrong-side stop fail)"
   return 0
 }
 
@@ -780,7 +963,7 @@ SECONDS_ARG=""
 for arg in "$@"; do
   case "$arg" in
     --force-entry) FORCE_ENTRY=1 ;;
-    start | status | logs | stop | reset | run | verify | verify-exit | verify-any | summary | self-test) COMMAND="$arg" ;;
+    start | status | logs | stop | reset | run | verify | verify-exit | verify-any | verify-stoploss | summary | self-test) COMMAND="$arg" ;;
     '' | *[!0-9]*) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
     *) SECONDS_ARG="$arg" ;;
   esac
@@ -796,6 +979,7 @@ case "$COMMAND" in
   verify) cmd_verify "${SECONDS_ARG:-90}" ;;
   verify-exit) cmd_verify_exit "${SECONDS_ARG:-90}" ;;
   verify-any) cmd_verify_any "${SECONDS_ARG:-120}" ;;
+  verify-stoploss) cmd_verify_stoploss ;;
   summary) cmd_summary ;;
   self-test) cmd_self_test ;;
   *) usage; exit 2 ;;

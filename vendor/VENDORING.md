@@ -98,8 +98,9 @@ the process dies early. Both commands print the captured error count.
 `scripts/strategies/RoiExitStrategy.py`, which never sets an exit signal, and requires
 `exit_reason=roi`. So a closed row is not enough — a regression that stops freqtrade's
 ROI rule from closing a trade fails the gate instead of hiding behind the forced exit.
-ROI is the only normal exit path that can be gated this way; see the stop-loss note
-below for why the stop-loss path cannot be made deterministic on live data.
+ROI is the only normal exit path the live gate can prove; the stop-loss path is covered
+by the separate offline backtest gate (`verify-stoploss`, see below) because on live
+data it cannot be made deterministic.
 
 All harness orders use market order types, so dry-run fills happen immediately instead
 of waiting for a limit price to cross. Freqtrade rejects market orders unless both
@@ -124,7 +125,10 @@ log, 0 errors and exit code 0. `run 45` showed state `RUNNING`, five heartbeats 
 Harness details worth knowing:
 
 - Scratch state is `var/freqtrade-dryrun/` (gitignored): generated config, copied
-  strategy, log, pidfile and `tradesv3.dryrun.sqlite`.
+  strategy, log, pidfile and `tradesv3.dryrun.sqlite`. The offline stop-loss gate keeps
+  its own state in `var/freqtrade-backtest/` (config, copied fixture and strategy,
+  `logs/backtest.log`, `backtest_results/`), so it never touches live state and its
+  results cannot leak into the live gate.
 - `initial_state: "running"` is set explicitly; freqtrade otherwise defaults to
   `STOPPED` when the key is absent, and the loop only idles there.
 - The launcher enables job control (`set -m`) before backgrounding, because a
@@ -153,9 +157,9 @@ Harness details worth knowing:
   threshold would turn the CI gate into a coin flip. It still exercises the real path
   (ROI bookkeeping, exit scheduling, market exit order), unlike a stop-loss test which
   needs a 10% move.
-- Stop-loss exits are deliberately **not** part of the gate: against live public data
-  they cannot be made deterministic, so ROI is the only normal exit path the gate can
-  prove. The engine always places the stop on the losing side of the price —
+- Stop-loss exits are **not** part of the live gate, because against live public data
+  they cannot be made deterministic. The engine always places the stop on the losing
+  side of the price —
   `Trade.adjust_stop_loss()` computes `current_price * (1 - abs(stoploss / leverage))`
   rounded up to a tick for a long, a `custom_stoploss` value goes through the same
   `abs()` formula (and a `0.0` return is dropped by the truthiness check in
@@ -164,10 +168,26 @@ Harness details worth knowing:
   the entry price, so the exit can only happen once the market trades through the stop.
   Measured on this host with `stoploss = -0.0002` (0.02%), `minimal_roi` unreachable and
   no exit signal: three 40s runs produced `exit_reason=stop_loss` twice and a
-  still-open trade once. Same config, same venue, same window, different outcome — a
-  stop-loss gate would be flaky rather than red when the exit is broken. Proving it
-  needs fixed candles (a backtest), which is a different harness and not what the live
-  verify gate checks.
+  still-open trade once. Same config, same venue, same window, different outcome — such
+  a gate would be flaky rather than red when the exit is broken.
+- The stop-loss path is covered instead by `verify-stoploss`, an offline backtest kept
+  outside the live gate. `scripts/backtest-fixtures/btc_usdt_5m.json` holds five
+  positional `[date_ms, open, high, low, close, volume]` candles (synthetic, so the
+  adverse move is guaranteed rather than downloaded): the first candle is flat at 100,
+  entry fills at the second candle's open (100.20), and the third candle's low (97.00)
+  trades through the 98.20 stop. `StopLossExitStrategy` enters once, never signals an
+  exit and sets an unreachable ROI (100), so a closed trade can only come from the
+  stop. The gate asserts the exported summary holds exactly one trade, that its only
+  exit reason is `stop_loss`, that the trade lost about 2% (a break-even "stop" would
+  mean the stop sat on the winning side) and that the run logged no ERROR lines. A
+  broken stop-loss path fails here instead of going untested, and the live gate stays
+  deterministic. The engine still loads venue market metadata through ccxt even for a
+  backtest, so the gate tries `okx kraken coinbase` and exits 3 (CI warns, does not
+  fail) when none is reachable; every price it trades is local, so the verdict and the
+  exit reason do not depend on the venue or on where the market moves. Venue precision
+  can shift the recorded loss by a few basis points (0.02% on OKX, 0.025% on Kraken in
+  local runs), which is why the gate checks a band around the fixture's stop distance
+  rather than one exact percentage.
 - `verify-any` requires both gates from the venue it selects: forced entry/exit first,
   then the ROI gate on that same venue. It does not fall through after an ROI failure,
   because the forced run already proved the venue works — a failure there is engine or
@@ -199,7 +219,10 @@ Harness details worth knowing:
   `budget_slice` (cap, clamp to the time left, refuse an attempt it cannot fit) and
   `unverified_status` (probe-only rejections are 3; a walk that reached the gate and
   failed, or was cut off by our own budget, is 1). That keeps the OKX job's geo-block
-  tolerance from quietly widening into a pass for a genuine primary-venue failure.
+  tolerance from quietly widening into a pass for a genuine primary-venue failure. It
+  also pins the offline stop-loss verdict (`stoploss_verdict`): one `stop_loss` trade at
+  -2.29% passes, while an ROI exit, no trade at all, or a -0.05% break-even "stop"
+  fails, so the backtest gate cannot decay into a green run that proves nothing.
 
 ## CI
 
@@ -256,6 +279,21 @@ instead of hiding behind a green fallback. There is no `continue-on-error` on th
 a blanket tolerance would have swallowed exactly the failure this job exists to catch.
 It also writes its own step summary, so the OKX row shows whether the venue verified
 or merely warned as probe-blocked.
+
+`verify-stoploss-backtest` covers the exit path the live gate cannot prove
+deterministically. It installs the same engine, then runs
+`scripts/freqtrade-dryrun.sh verify-stoploss`: a backtest of `StopLossExitStrategy`
+over `scripts/backtest-fixtures/btc_usdt_5m.json`, a committed five-candle fixture
+whose third candle trades 3% below the entry, so the stop is hit by construction. The
+gate requires exactly one trade, `stop_loss` as its only exit reason, a loss of about
+2% and no ERROR lines; anything else fails the job. It is a separate job on purpose:
+the live gate must not depend on market luck, and this one must not depend on a
+working live loop. Market metadata still comes from ccxt, so `verify-stoploss` tries
+`okx kraken coinbase`, and exit 3 (no venue reachable) becomes a `::warning` rather
+than a red run — the same environment tolerance as the OKX job, with every price it
+trades coming from the fixture either way. A stop that never fires is not silently
+accepted: the backtest's closing `force_exit` at the end of the fixture fails the
+exit-reason assertion.
 
 GitHub runners are US-hosted and venues geo-block US IPs (Binance answers 451 from
 this host), so CI must not hardcode one exchange. The repo variable

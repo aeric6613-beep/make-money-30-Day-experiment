@@ -9,6 +9,7 @@ on:
       - "scripts/freqtrade-dryrun.sh"
       - "scripts/fetch-freqtrade.sh"
       - "scripts/strategies/**"
+      - "scripts/backtest-fixtures/**"
       - "vendor/freqtrade.pin"
       - "vendor/VENDORING.md"
       - ".github/workflows/dryrun-verify.yml"
@@ -17,6 +18,7 @@ on:
       - "scripts/freqtrade-dryrun.sh"
       - "scripts/fetch-freqtrade.sh"
       - "scripts/strategies/**"
+      - "scripts/backtest-fixtures/**"
       - "vendor/freqtrade.pin"
       - "vendor/VENDORING.md"
       - ".github/workflows/dryrun-verify.yml"
@@ -122,6 +124,61 @@ jobs:
       - name: Write run summary
         if: always()
         run: bash scripts/freqtrade-dryrun.sh summary >> "$GITHUB_STEP_SUMMARY"
+
+  # Stop-loss exits cannot be gated on live data (the engine always places the stop on
+  # the losing side of the price, so the exit waits for a real adverse move), but they
+  # are still tested: this job backtests a committed candle fixture where the drop is
+  # guaranteed, so a broken stop-loss path fails here on every run instead of going
+  # unexercised. Separate from the live gate on purpose — no keys, no bot loop, no
+  # dependency on where the market happens to move.
+  verify-stoploss-backtest:
+    name: freqtrade stop-loss exit (offline backtest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py312-${{ hashFiles('vendor/freqtrade.pin') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py312-
+
+      - name: Materialise vendored engine and venv
+        run: bash scripts/fetch-freqtrade.sh --install
+
+      # exit 3 means no venue served the market metadata the engine loads at startup
+      # (a runner geo-block, not a stop-loss failure), so that one is a warning;
+      # every other non-zero code means the stop-loss path did not verify and is red.
+      - name: Verify stop-loss exit on fixed candles
+        run: |
+          set +e
+          bash scripts/freqtrade-dryrun.sh verify-stoploss
+          rc=$?
+          set -e
+          if [ "$rc" -eq 3 ]; then
+            echo "::warning title=Stop-loss gate skipped::No venue served market metadata on this runner, so the offline stop-loss backtest did not run (environment, not a regression)."
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Upload backtest log and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: freqtrade-stoploss-backtest
+          path: |
+            var/freqtrade-backtest/logs/backtest.log
+            var/freqtrade-backtest/backtest_results/
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The job above proves *a* live loop runs. That means a regression on the primary
   # venue — OKX, the harness default and what local runs use — can pass CI on a
