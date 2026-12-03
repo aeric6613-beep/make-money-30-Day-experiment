@@ -72,6 +72,7 @@ supplies ~180 days of 1h candles. Override with
 
 ```bash
 bash scripts/freqtrade-dryrun.sh verify 90   # forced entry, asserts sqlite row, gates on errors
+bash scripts/freqtrade-dryrun.sh verify-exit 90  # same gate, trade must close via the ROI rule
 bash scripts/freqtrade-dryrun.sh start       # background bot, detached (setsid)
 bash scripts/freqtrade-dryrun.sh status      # pid, uptime, heartbeats, signals, errors, trades, log tail
 bash scripts/freqtrade-dryrun.sh logs        # follow the log
@@ -85,12 +86,18 @@ bash scripts/freqtrade-dryrun.sh self-test   # gate self-test: no engine, no net
 `verify` is the CI-style gate: it resets state, runs the harness strategy
 `scripts/strategies/ForceEntryStrategy.py`, polls the sqlite DB until a **closed**
 trade row appears, stops the bot, then exits 0 only if both order sides completed
-(`is_open = 0` with `close_rate` and `exit_reason` populated) and the log shows no
-errors. The harness strategy enters once (only while no trade exists) and exits only
-while a trade is open, which also avoids freqtrade ignoring entries that arrive on
-the same candle as an exit signal. `run` also exits non-zero when the bot logged a
-` - ERROR - ` line or a traceback during the window, and when the process dies early.
-Both commands print the captured error count.
+(`is_open = 0` with `close_rate` and `exit_reason` populated), the log shows no
+errors, and the trade exited through the path the gate asked for
+(`exit_reason=forced_exit`). The harness strategy enters once (only while no trade
+exists) and exits only while a trade is open, which also avoids freqtrade ignoring
+entries that arrive on the same candle as an exit signal. `run` also exits non-zero
+when the bot logged a ` - ERROR - ` line or a traceback during the window, and when
+the process dies early. Both commands print the captured error count.
+
+`verify-exit` is the same gate with a different exit path: it runs
+`scripts/strategies/RoiExitStrategy.py`, which never sets an exit signal, and requires
+`exit_reason=roi`. So a closed row is not enough — a regression that stops freqtrade's
+ROI rule from closing a trade fails the gate instead of hiding behind the forced exit.
 
 All harness orders use market order types, so dry-run fills happen immediately instead
 of waiting for a limit price to cross. Freqtrade rejects market orders unless both
@@ -137,6 +144,17 @@ Harness details worth knowing:
   and the run exits 1 with `not reached in <n>s budget: ...`. A slow runner therefore
   reports which venues it never tried, instead of being killed at the CI job timeout
   with no verdict.
+- The ROI gate's determinism comes from the strategy, not from the market: the ROI
+  threshold is negative (`minimal_roi = {"0": -0.01}`), and freqtrade's
+  `min_roi_reached()` is `current_profit > roi`, so the engine's ROI exit fires on the
+  first evaluation after entry regardless of price direction. A price-dependent
+  threshold would turn the CI gate into a coin flip. It still exercises the real path
+  (ROI bookkeeping, exit scheduling, market exit order), unlike a stop-loss test which
+  needs a 10% move.
+- `verify-any` requires both gates from the venue it selects: forced entry/exit first,
+  then the ROI gate on that same venue. It does not fall through after an ROI failure,
+  because the forced run already proved the venue works — a failure there is engine or
+  strategy logic, and retrying a different venue would only mask it.
 - Signals depend on candle closes; a 45s window may legitimately show zero entries.
   Use `reset` between experiments so simulated trades and wallet history do not carry
   over. This is still not a profitability test.
@@ -147,7 +165,8 @@ Harness details worth knowing:
   instead of a log. The directory is cleared at the start of each `verify-any`.
 - The same directory holds `results.tsv`, one line per candidate (`venue`, outcome,
   seconds, detail) with outcomes `verified`, `verify-failed`, `probe-skipped` and
-  `budget-skipped`. `summary` renders it as Markdown naming the venue that verified;
+  `budget-skipped`. The accepted venue gets a second line labelled `<venue> (roi)` for
+  its ROI-gate run. `summary` renders it as Markdown naming the venue that verified;
   the workflow appends that to `$GITHUB_STEP_SUMMARY`, so a green run is auditable
   from the run page without opening the artifact.
 - `run` and `verify` (so every `verify-any` candidate) install an `EXIT`/`INT`/`TERM`
@@ -189,7 +208,9 @@ shell must expand `$$`/`$1`/`$@` itself.
    (`CANDIDATES`, default `okx kraken bybit gateio kucoin coinbase`). Each candidate is first
    probed through the engine's own ccxt (load markets, fetch five real candles for the
    pair) and then put through the full verify gate, so a venue is only accepted if
-   freqtrade itself can run the loop there
+   freqtrade itself can run the loop there. The venue that passes is then put through
+   the ROI gate as well, so both the forced and the normal exit path are covered by a
+   green run
 4. probe failures (US geo-block) and verify failures (freqtrade-level rejection,
    transient outage) both fall through to the next candidate; the job goes red only
    when every candidate fails, and the failure names the stage for each one

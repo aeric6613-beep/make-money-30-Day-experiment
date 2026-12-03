@@ -8,6 +8,7 @@
 #
 # Usage:
 #   bash scripts/freqtrade-dryrun.sh verify [secs]  # forced entry, assert sqlite row (gate)
+#   bash scripts/freqtrade-dryrun.sh verify-exit [secs]  # same gate, but closed by the ROI exit
 #   bash scripts/freqtrade-dryrun.sh verify-any [secs]  # verify, falling through candidates
 #   bash scripts/freqtrade-dryrun.sh summary        # markdown: how the last verify-any went
 #   bash scripts/freqtrade-dryrun.sh self-test      # fast gate self-test (no engine, no network)
@@ -17,6 +18,10 @@
 #   bash scripts/freqtrade-dryrun.sh stop           # graceful SIGINT, then wait
 #   bash scripts/freqtrade-dryrun.sh reset          # stop + wipe dry-run state
 #   bash scripts/freqtrade-dryrun.sh run [secs]     # start, watch, report, stop
+#
+# `verify` closes the trade with an exit signal; `verify-exit` (and verify-any, after
+# its forced gate passes) closes it through freqtrade's own ROI rule instead, so a
+# broken normal exit cannot hide behind the forced-exit path.
 #
 # --force-entry may be added to start/run to use the forced-entry strategy.
 #
@@ -50,6 +55,9 @@ DRY_RUN_WALLET="${DRY_RUN_WALLET:-1000}"
 MAX_OPEN_TRADES="${MAX_OPEN_TRADES:-3}"
 READY_TIMEOUT="${READY_TIMEOUT:-90}"
 FORCE_ENTRY="${FORCE_ENTRY:-0}"
+# forced = the strategy signals the exit; roi = freqtrade's ROI rule must close it.
+# Set by `verify-exit` and by verify-any's second gate; empty elsewhere.
+EXIT_MODE="${EXIT_MODE:-}"
 # Whole-invocation wall-clock allowance for verify-any, all candidates together. A
 # slow or stalling runner then fails on our own terms with a message that names the
 # venues it never reached, instead of being killed at the CI job timeout with no
@@ -70,13 +78,29 @@ require_engine() {
 }
 
 strategy_name() {
-  if [[ "$FORCE_ENTRY" == "1" ]]; then echo "ForceEntryStrategy"; else echo "SampleStrategy"; fi
+  if [[ "$EXIT_MODE" == "roi" ]]; then
+    echo "RoiExitStrategy"
+  elif [[ "$FORCE_ENTRY" == "1" ]]; then
+    echo "ForceEntryStrategy"
+  else
+    echo "SampleStrategy"
+  fi
+}
+
+# The exit path a gate run must observe, checked against sqlite: the forced path names
+# its own exit tag, the ROI path must show freqtrade's ExitType.ROI.
+expected_exit() {
+  if [[ "$EXIT_MODE" == "roi" ]]; then echo "roi"; else echo "forced_exit"; fi
 }
 
 write_config() {
   local strategy process_only
   strategy="$(strategy_name)"
-  if [[ "$FORCE_ENTRY" == "1" ]]; then process_only="false"; else process_only="true"; fi
+  if [[ "$FORCE_ENTRY" == "1" || "$EXIT_MODE" == "roi" ]]; then
+    process_only="false"
+  else
+    process_only="true"
+  fi
   mkdir -p "$USERDIR/logs" "$USERDIR/strategies"
   cat > "$CONFIG" <<JSON
 {
@@ -125,7 +149,9 @@ write_config() {
   "dataformat_trades": "feather"
 }
 JSON
-  if [[ "$FORCE_ENTRY" == "1" ]]; then
+  if [[ "$EXIT_MODE" == "roi" ]]; then
+    cp -f "$ROOT/scripts/strategies/RoiExitStrategy.py" "$USERDIR/strategies/$strategy.py"
+  elif [[ "$FORCE_ENTRY" == "1" ]]; then
     cp -f "$ROOT/scripts/strategies/ForceEntryStrategy.py" "$USERDIR/strategies/$strategy.py"
   else
     # Bundled example strategy: real indicators (TA-Lib / ft-pandas-ta) and signals.
@@ -201,11 +227,34 @@ print(
 PY
 }
 
+db_last_exit_reason() {
+  [[ -f "$DB" ]] || { echo ""; return 0; }
+  local out
+  out="$(
+    "$FT_PY" - "$DB" <<'PY' 2>/dev/null || true
+import sqlite3
+import sys
+
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+try:
+    row = con.execute(
+        "SELECT exit_reason FROM trades WHERE is_open = 0 ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    print(row[0] if row else "")
+except sqlite3.Error:
+    print("")
+PY
+  )"
+  echo "$out"
+}
+
 # Gate verdict: the single place that decides pass/fail for `verify`. Split out from
 # cmd_verify so `self-test` can exercise the exact boundary in milliseconds, without
-# an engine install or an exchange.
+# an engine install or an exchange. `expected`/`actual` are the exit reason the gate
+# demanded and the one sqlite recorded; empty `expected` skips that assertion.
 verify_verdict() {
   local closed="$1" errors="$2" log="$3" secs="$4" detail="$5"
+  local expected="${6:-}" actual="${7:-}"
   if ((closed == 0)); then
     echo "FAIL: no closed trade within ${secs}s (entry and/or exit did not complete)" >&2
     return 1
@@ -213,6 +262,11 @@ verify_verdict() {
   if ((errors > 0)); then
     echo "FAIL: $errors error line(s) in $log" >&2
     grep -E ' - ERROR - |Traceback' "$log" | tail -n 5 >&2 || true
+    return 1
+  fi
+  if [[ -n "$expected" && "$actual" != "$expected" ]]; then
+    echo "FAIL: closed trade exited via '${actual:-unknown}', expected '$expected'" >&2
+    echo "      (the $expected exit path did not fire, so it is untested even though the row closed)" >&2
     return 1
   fi
   echo "PASS: $closed simulated trade(s) entered and closed in sqlite -> $detail"
@@ -269,7 +323,8 @@ render_summary() {
     return 0
   fi
   local verified
-  verified="$(awk -F'\t' '$2 == "verified" { printf "%s%s", sep, $1; sep = ", " }' "$file")"
+  # One name per venue: the ROI gate adds an `okx (roi)` row for the same venue.
+  verified="$(awk -F'\t' '$2 == "verified" { v = $1; sub(/ \(roi\)$/, "", v); if (!(v in seen)) { seen[v] = 1; printf "%s%s", sep, v; sep = ", " } }' "$file")"
   echo "## Dry-run live-loop gate"
   echo
   if [[ -n "$verified" ]]; then
@@ -456,6 +511,8 @@ cmd_run() {
 
 cmd_verify() {
   local secs="${1:-90}"
+  local expected
+  expected="$(expected_exit)"
   begin_stop_guard
   FORCE_ENTRY=1
   cmd_reset >/dev/null
@@ -473,13 +530,21 @@ cmd_verify() {
     fi
   done
 
-  local errors detail
+  local errors detail actual
   errors="$(error_count)"
   detail="$(db_latest_closed)"
+  actual="$(db_last_exit_reason)"
   cmd_status || true
   cmd_stop
 
-  verify_verdict "$closed" "$errors" "$LOG" "$secs" "$detail"
+  verify_verdict "$closed" "$errors" "$LOG" "$secs" "$detail" "$expected" "$actual"
+}
+
+# The same gate, but the trade must close through freqtrade's ROI rule rather than the
+# strategy's exit signal, so a broken normal exit fails the gate too.
+cmd_verify_exit() {
+  EXIT_MODE=roi
+  cmd_verify "${1:-90}"
 }
 
 # CI gate: try each candidate until the real verify gate passes on one of them.
@@ -536,8 +601,32 @@ cmd_verify_any() {
     archive_attempt "$exchange"
     elapsed=$((SECONDS - started))
     if ((rc == 0)); then
-      record_attempt "$exchange" verified "$elapsed" "trade entered and closed, 0 errors"
-      echo "PASS: live loop verified on $exchange"
+      record_attempt "$exchange" verified "$elapsed" "forced exit closed a trade, 0 errors"
+      echo "PASS: forced-exit gate verified on $exchange"
+
+      # Second gate on the venue that just proved it can run: the forced exit above
+      # signals its own way out, so it never exercises freqtrade's ROI/stoploss exit
+      # decision. A regression there would still pass CI without this run. No
+      # fall-through: the venue works, so a failure here is engine/strategy logic.
+      if ! slice="$(budget_slice "$deadline" "$secs" "$MIN_VERIFY_SLICE")"; then
+        record_attempt "$exchange (roi)" budget-skipped 0 \
+          "not started: ${budget}s budget exhausted by the forced gate"
+        echo "FAIL: budget exhausted before the ROI exit gate on $exchange" >&2
+        return 1
+      fi
+      started=$SECONDS
+      rc=0
+      ( EXIT_MODE=roi; cmd_verify "$slice" ) || rc=$?
+      archive_attempt "$exchange-roi"
+      elapsed=$((SECONDS - started))
+      if ((rc != 0)); then
+        record_attempt "$exchange (roi)" verify-failed "$elapsed" \
+          "ROI exit gate failed (trade not closed by the ROI rule, or errors)"
+        echo "FAIL: ROI exit gate failed on $exchange" >&2
+        return 1
+      fi
+      record_attempt "$exchange (roi)" verified "$elapsed" "ROI exit closed a trade, 0 errors"
+      echo "PASS: ROI exit verified on $exchange"
       return 0
     fi
     record_attempt "$exchange" verify-failed "$elapsed" \
@@ -665,7 +754,24 @@ cmd_self_test() {
     return 1
   fi
 
-  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget and verify-vs-probe exits fail)"
+  # 7. the exit-reason assertion: a closed row is not enough, the gate must see the
+  # exit path it asked for, and must fail when it sees a different one.
+  rc=0; out="$(verify_verdict 1 0 "$log" 90 'id=1' roi roi 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    echo "FAIL: self-test rejected a trade closed by the expected exit path: $out" >&2
+    return 1
+  fi
+  rc=0; out="$(verify_verdict 1 0 "$log" 90 'id=1' roi forced_exit 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test passed a trade that exited via the wrong path" >&2
+    return 1
+  fi
+  case "$out" in
+    *"exited via 'forced_exit', expected 'roi'"*) ;;
+    *) echo "FAIL: self-test exit-path failure did not name both reasons: $out" >&2; return 1 ;;
+  esac
+
+  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits and wrong exit path fail)"
   return 0
 }
 
@@ -674,7 +780,7 @@ SECONDS_ARG=""
 for arg in "$@"; do
   case "$arg" in
     --force-entry) FORCE_ENTRY=1 ;;
-    start | status | logs | stop | reset | run | verify | verify-any | summary | self-test) COMMAND="$arg" ;;
+    start | status | logs | stop | reset | run | verify | verify-exit | verify-any | summary | self-test) COMMAND="$arg" ;;
     '' | *[!0-9]*) echo "unknown argument: $arg" >&2; usage >&2; exit 2 ;;
     *) SECONDS_ARG="$arg" ;;
   esac
@@ -688,6 +794,7 @@ case "$COMMAND" in
   reset) cmd_reset ;;
   run) cmd_run "${SECONDS_ARG:-120}" ;;
   verify) cmd_verify "${SECONDS_ARG:-90}" ;;
+  verify-exit) cmd_verify_exit "${SECONDS_ARG:-90}" ;;
   verify-any) cmd_verify_any "${SECONDS_ARG:-120}" ;;
   summary) cmd_summary ;;
   self-test) cmd_self_test ;;
