@@ -47,7 +47,9 @@
 # leverage from the strategy alone (in futures mode only), which a shell harness cannot
 # bound, so any declared leverage above 1 is refused instead of assumed. It also refuses
 # FREQTRADE__STAKE_AMOUNT / FREQTRADE__MAX_OPEN_TRADES: the engine merges those over the
-# generated config, which would replace the numbers the cap was checked against.
+# generated config, which would replace the numbers the cap was checked against. For the
+# same reason it refuses FREQTRADE__DRY_RUN, which would turn a verified live start into a
+# simulation that looks like one.
 #
 # Exit codes: 0 healthy; 1 startup failure, early exit, logged error or missing
 # trade (verify); 2 bad usage; 3 verify-any where every candidate was rejected by
@@ -290,15 +292,15 @@ live_guard() {
 }
 
 
-# The exposure verdict only bounds the numbers the harness is about to write into the
-# config. freqtrade deep-merges FREQTRADE__* over that config (Configuration.load_config),
-# so a sizing override in the environment would replace the very values the cap was
-# computed from and the cap would pass on numbers the bot never runs with. Live refuses
-# those overrides outright rather than validating values it will not use. `size_env` /
-# `max_open_env` are the raw FREQTRADE__STAKE_AMOUNT / FREQTRADE__MAX_OPEN_TRADES values,
-# empty when unset.
-sizing_override_guard() {
-  local size_env="$1" max_open_env="$2"
+# The guards above only bound what the harness is about to write into the config.
+# freqtrade deep-merges FREQTRADE__* over that config (Configuration.load_config), so an
+# environment variable can replace the very values that were checked: a sizing override
+# would let the cap pass on numbers the bot never runs with, and dry_run would turn a
+# verified live start into a simulation that still looks like one. Live refuses those
+# overrides outright rather than validating values it will not use. Each argument is a raw
+# FREQTRADE__* value, empty when unset.
+env_override_guard() {
+  local size_env="$1" max_open_env="$2" dry_run_env="$3"
   if [[ -n "$size_env" ]]; then
     echo "refusing to start live: FREQTRADE__STAKE_AMOUNT='$size_env' would override the stake" \
       "the exposure cap was checked against; set STAKE_AMOUNT instead" >&2
@@ -307,6 +309,11 @@ sizing_override_guard() {
   if [[ -n "$max_open_env" ]]; then
     echo "refusing to start live: FREQTRADE__MAX_OPEN_TRADES='$max_open_env' would override the" \
       "trade count the exposure cap was checked against; set MAX_OPEN_TRADES instead" >&2
+    return 1
+  fi
+  if [[ -n "$dry_run_env" ]]; then
+    echo "refusing to start live: FREQTRADE__DRY_RUN='$dry_run_env' would override" \
+      "dry_run: false and simulate instead of trading; unset it to go live" >&2
     return 1
   fi
   return 0
@@ -785,8 +792,8 @@ cmd_live_start() {
   # installed badly.
   live_guard "${CONFIRM_LIVE:-0}" "$key_set" "$secret_set" "$LIVE_STRATEGY" "$strategy_file" ||
     return 1
-  sizing_override_guard "${FREQTRADE__STAKE_AMOUNT:-}" "${FREQTRADE__MAX_OPEN_TRADES:-}" ||
-    return 1
+  env_override_guard "${FREQTRADE__STAKE_AMOUNT:-}" "${FREQTRADE__MAX_OPEN_TRADES:-}" \
+    "${FREQTRADE__DRY_RUN:-}" || return 1
   leverage_guard "$LIVE_MAX_LEVERAGE" "${FREQTRADE__TRADING_MODE:-}" \
     "${FREQTRADE__MARGIN_MODE:-}" || return 1
   exposure_verdict "$STAKE_AMOUNT" "$MAX_OPEN_TRADES" "$LIVE_MAX_LEVERAGE" "$LIVE_MAX_EXPOSURE" ||
@@ -1565,34 +1572,51 @@ cmd_self_test() {
     return 1
   fi
 
-  # 13. sizing overrides: the cap is computed from STAKE_AMOUNT and MAX_OPEN_TRADES, and
-  # an env var in those same config keys would override both after the check. Unset is
-  # fine; either override is refused, naming the harness variable to set instead.
-  rc=0; out="$(sizing_override_guard '' '' 2>&1)" || rc=$?
+  # 13. environment overrides: the cap is computed from STAKE_AMOUNT and MAX_OPEN_TRADES,
+  # and dry_run is what makes this the live mode, so an env var in any of those config keys
+  # would override the check after it ran. Unset is fine; each override is refused, naming
+  # the harness variable to set instead.
+  rc=0; out="$(env_override_guard '' '' '' 2>&1)" || rc=$?
   if ((rc != 0)); then
-    echo "FAIL: self-test sizing guard rejected an unset environment: $out" >&2
+    echo "FAIL: self-test override guard rejected an unset environment: $out" >&2
     return 1
   fi
-  rc=0; out="$(sizing_override_guard 500 '' 2>&1)" || rc=$?
+  rc=0; out="$(env_override_guard 500 '' '' 2>&1)" || rc=$?
   if ((rc == 0)); then
-    echo "FAIL: self-test sizing guard allowed a FREQTRADE__STAKE_AMOUNT override" >&2
+    echo "FAIL: self-test override guard allowed a FREQTRADE__STAKE_AMOUNT override" >&2
     return 1
   fi
   case "$out" in
     *"FREQTRADE__STAKE_AMOUNT='500'"*"STAKE_AMOUNT"*) ;;
     *) echo "FAIL: self-test stake override refusal did not name both variables: $out" >&2; return 1 ;;
   esac
-  rc=0; out="$(sizing_override_guard '' 50 2>&1)" || rc=$?
+  rc=0; out="$(env_override_guard '' 50 '' 2>&1)" || rc=$?
   if ((rc == 0)); then
-    echo "FAIL: self-test sizing guard allowed a FREQTRADE__MAX_OPEN_TRADES override" >&2
+    echo "FAIL: self-test override guard allowed a FREQTRADE__MAX_OPEN_TRADES override" >&2
     return 1
   fi
   case "$out" in
     *"FREQTRADE__MAX_OPEN_TRADES='50'"*"MAX_OPEN_TRADES"*) ;;
     *) echo "FAIL: self-test trade-count override refusal did not name both variables: $out" >&2; return 1 ;;
   esac
+  rc=0; out="$(env_override_guard '' '' true 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test override guard allowed a FREQTRADE__DRY_RUN override" >&2
+    return 1
+  fi
+  case "$out" in
+    *"FREQTRADE__DRY_RUN='true'"*"dry_run: false"*) ;;
+    *) echo "FAIL: self-test dry_run override refusal did not name the variable and the config value: $out" >&2; return 1 ;;
+  esac
+  # false is still an override: the engine would merge it over the config's dry_run: false,
+  # so the harness refuses the variable rather than judging the value.
+  rc=0; out="$(env_override_guard '' '' false 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    echo "FAIL: self-test override guard allowed an explicit FREQTRADE__DRY_RUN=false override" >&2
+    return 1
+  fi
 
-  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits, wrong exit path, a wrong-side stop and a mismatched row fail; live start is refused without CONFIRM_LIVE=1, keys, a real strategy, a leverage ceiling the spot pin can honour, a sizing env override, or an exposure under LIVE_MAX_EXPOSURE, and keeps its own spot-only, dry-run-free, credential-free state)"
+  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits, wrong exit path, a wrong-side stop and a mismatched row fail; live start is refused without CONFIRM_LIVE=1, keys, a real strategy, a leverage ceiling the spot pin can honour, a sizing or dry_run env override, or an exposure under LIVE_MAX_EXPOSURE, and keeps its own spot-only, dry-run-free, credential-free state)"
   return 0
 }
 

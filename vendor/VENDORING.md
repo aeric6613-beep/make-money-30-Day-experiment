@@ -287,13 +287,17 @@ bash scripts/freqtrade-dryrun.sh live-stop
   switch the engine into futures behind the generated config. The refusal says so and
   points at `LIVE_MAX_EXPOSURE` for sizing instead. A strategy cannot multiply real
   exposure past the cap because it never gets leverage to multiply with.
-- Sizing overrides refused: the cap is computed from `STAKE_AMOUNT` and
-  `MAX_OPEN_TRADES`, but freqtrade deep-merges `FREQTRADE__*` over the config it loads, so
-  `FREQTRADE__STAKE_AMOUNT` or `FREQTRADE__MAX_OPEN_TRADES` in the operator's environment
-  would replace exactly the values that were checked and the cap would pass on numbers
-  the bot never uses. `sizing_override_guard` refuses both (unset is fine) and says to set
-  the harness variable instead; self-test 13 covers it alongside the cap and leverage
-  cases.
+- Environment overrides refused: the checks above bound what the harness writes, but
+  freqtrade deep-merges `FREQTRADE__*` over the config it loads, so a variable in the
+  operator's environment replaces the checked value after the check.
+  `FREQTRADE__STAKE_AMOUNT` / `FREQTRADE__MAX_OPEN_TRADES` would leave the cap passing on
+  numbers the bot never runs with, and `FREQTRADE__DRY_RUN` would turn a verified live
+  start into a simulation that still looks live (even `false` is refused: the harness
+  judges the variable, not the value). `env_override_guard` refuses all three when set,
+  names the variable and the generated config value it would replace, and points at the
+  harness variable to set instead; self-test 13 covers it alongside the cap and leverage
+  cases. Credentials (`FREQTRADE__EXCHANGE__KEY` / `__SECRET`) are the one part of the
+  environment the live path is meant to read, and the only values it never writes.
 - One implementation, not two: `write_config` emits both configs, switched by
   `HARNESS_MODE`, which `set_live_paths` sets in the same call that retargets the paths,
   and `launch_bot` + `wait_for_ready` start both bots. The only branches are the fields
