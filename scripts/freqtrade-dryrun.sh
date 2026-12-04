@@ -41,15 +41,16 @@
 # with exchange credentials in FREQTRADE__EXCHANGE__KEY / FREQTRADE__EXCHANGE__SECRET
 # (never in a file) and with LIVE_STRATEGY naming a strategy placed in the live userdir.
 # The harness fixtures are refused there: they enter and exit continuously. It also
-# refuses to start when stake_amount * max_open_trades * leverage exceeds
-# LIVE_MAX_EXPOSURE (USDT, default 100), so the size of the bet is chosen on purpose
-# instead of inherited. Live is pinned to spot, so leverage is 1: the engine reads
-# leverage from the strategy alone (in futures mode only), which a shell harness cannot
-# bound, so any declared leverage above 1 is refused instead of assumed. It also refuses
-# FREQTRADE__STAKE_AMOUNT / FREQTRADE__MAX_OPEN_TRADES: the engine merges those over the
-# generated config, which would replace the numbers the cap was checked against. For the
-# same reason it refuses FREQTRADE__DRY_RUN, which would turn a verified live start into a
-# simulation that looks like one.
+# refuses to start when stake_amount * max_open_trades exceeds LIVE_MAX_EXPOSURE (USDT,
+# default 100), so the size of the bet is chosen on purpose instead of inherited. Live is
+# pinned to spot, so leverage is 1 whatever strategy is named: the engine reads leverage
+# from the strategy alone (in futures mode only), which a shell harness cannot bound, so
+# spot_guard refuses the environment overrides that would switch the mode behind the
+# generated config. It also refuses FREQTRADE__STAKE_AMOUNT /
+# FREQTRADE__MAX_OPEN_TRADES: the engine merges those over the generated config, which
+# would replace the numbers the cap was checked against. For the same reason it refuses
+# FREQTRADE__DRY_RUN, which would turn a verified live start into a simulation that looks
+# like one.
 #
 # Exit codes: 0 healthy; 1 startup failure, early exit, logged error or missing
 # trade (verify); 2 bad usage; 3 verify-any where every candidate was rejected by
@@ -82,11 +83,6 @@ LIVE_STRATEGY="${LIVE_STRATEGY:-}"
 # max_open_trades. Deliberately below the dry-run defaults (100 x 3 = 300 USDT), so
 # going live at size is an explicit decision rather than an inherited default.
 LIVE_MAX_EXPOSURE="${LIVE_MAX_EXPOSURE:-100}"
-# Leverage factor in that product. It exists so the cap arithmetic names the factor
-# rather than quietly assuming 1: the engine takes leverage from the strategy's
-# leverage() callback and clamps it only to the exchange maximum, and only outside spot
-# mode, so a harness ceiling can only be "spot". leverage_guard refuses the rest.
-LIVE_MAX_LEVERAGE="${LIVE_MAX_LEVERAGE:-1}"
 # Harness fixtures. ForceEntry/RoiExit exist to force an exit inside a 90s gate window,
 # StopLossExit sits still until a stop is hit and SampleStrategy is a code example, so
 # none of them may ever be started with real funds.
@@ -322,24 +318,14 @@ env_override_guard() {
 # Leverage is the one exposure factor the config cannot clamp. The engine reads it from
 # the strategy's leverage() callback and clamps it only to the exchange maximum, and only
 # when trading_mode is not spot (FreqtradeBot._get_valid_enter_price_and_stake). A shell
-# harness cannot bound a value that only exists at runtime, so live pins spot (leverage
-# 1) and refuses the two ways around that pin: a declared ceiling above 1, and an
-# environment override that would switch the mode behind the generated config. Pure, so
-# self-test pins every refusal without an engine. `mode_env`/`margin_env` are the raw
-# FREQTRADE__TRADING_MODE / FREQTRADE__MARGIN_MODE values, empty when unset.
-leverage_guard() {
-  local leverage="$1" mode_env="$2" margin_env="$3"
-  if ! [[ "$leverage" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
-    ! awk -v l="$leverage" 'BEGIN { exit !(l >= 1) }'; then
-    echo "refusing to start live: LIVE_MAX_LEVERAGE must be a number >= 1 (got '$leverage')" >&2
-    return 1
-  fi
-  if awk -v l="$leverage" 'BEGIN { exit !(l > 1) }'; then
-    echo "refusing to start live: LIVE_MAX_LEVERAGE $leverage > 1 cannot be enforced here -" \
-      "freqtrade takes leverage from the strategy and only in futures mode, so live is spot-only" >&2
-    echo "  keep LIVE_MAX_LEVERAGE=1 and raise LIVE_MAX_EXPOSURE if the bet should be larger" >&2
-    return 1
-  fi
+# harness cannot bound a value that only exists at runtime, so live pins spot, where
+# leverage is structurally 1. What is left to enforce is the pin itself: refuse the
+# environment overrides that would switch the mode behind the generated config, since a
+# strategy cannot multiply real exposure past a cap it never gets leverage to multiply
+# with. Pure, so self-test pins both refusals without an engine. `mode_env`/`margin_env`
+# are the raw FREQTRADE__TRADING_MODE / FREQTRADE__MARGIN_MODE values, empty when unset.
+spot_guard() {
+  local mode_env="$1" margin_env="$2"
   if [[ -n "$mode_env" && "${mode_env,,}" != "spot" ]]; then
     echo "refusing to start live: FREQTRADE__TRADING_MODE='$mode_env' would let the strategy" \
       "set leverage; live mode is pinned to spot" >&2
@@ -353,13 +339,12 @@ leverage_guard() {
 }
 
 # Exposure verdict: the most the bot can commit at once is stake_amount times
-# max_open_trades times leverage, so that whole product is capped before any real funds
-# are involved. A cap that only exists in a doc is not a cap, so live refuses to start
-# above it. Pure, so self-test pins the arithmetic and the boundary without an engine or
-# an exchange. The leverage factor is the declared ceiling LIVE_MAX_LEVERAGE, which
-# leverage_guard keeps at the 1 the spot pin actually guarantees.
+# max_open_trades (leverage is 1 under the spot pin), so that whole product is capped
+# before any real funds are involved. A cap that only exists in a doc is not a cap, so
+# live refuses to start above it. Pure, so self-test pins the arithmetic and the
+# boundary without an engine or an exchange.
 exposure_verdict() {
-  local stake="$1" max_open="$2" leverage="$3" cap="$4" exposure
+  local stake="$1" max_open="$2" cap="$3" exposure
   if ! [[ "$stake" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     echo "refusing to start live: STAKE_AMOUNT must be a number of USDT (got '$stake')" >&2
     return 1
@@ -369,25 +354,20 @@ exposure_verdict() {
       "(got '$max_open'); unlimited or negative open trades cannot be capped" >&2
     return 1
   fi
-  if ! [[ "$leverage" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
-    ! awk -v l="$leverage" 'BEGIN { exit !(l >= 1) }'; then
-    echo "refusing to start live: LIVE_MAX_LEVERAGE must be a number >= 1 (got '$leverage')" >&2
-    return 1
-  fi
   if ! [[ "$cap" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     echo "refusing to start live: LIVE_MAX_EXPOSURE must be a number of USDT (got '$cap')" >&2
     return 1
   fi
-  exposure="$(awk -v s="$stake" -v m="$max_open" -v l="$leverage" \
-    'BEGIN { printf "%.2f", s * m * l }')"
+  exposure="$(awk -v s="$stake" -v m="$max_open" \
+    'BEGIN { printf "%.2f", s * m }')"
   if ! awk -v e="$exposure" -v c="$cap" 'BEGIN { exit !(e <= c) }'; then
-    echo "refusing to start live: stake $stake x max_open_trades $max_open x leverage $leverage" \
+    echo "refusing to start live: stake $stake x max_open_trades $max_open" \
       "= $exposure USDT, above the LIVE_MAX_EXPOSURE cap of $cap USDT" >&2
-    echo "  lower STAKE_AMOUNT, MAX_OPEN_TRADES or leverage, or raise LIVE_MAX_EXPOSURE deliberately" >&2
+    echo "  lower STAKE_AMOUNT or MAX_OPEN_TRADES, or raise LIVE_MAX_EXPOSURE deliberately" >&2
     return 1
   fi
   echo "exposure: $exposure USDT max" \
-    "(stake $stake x max_open_trades $max_open x leverage $leverage), cap $cap USDT"
+    "(stake $stake x max_open_trades $max_open), cap $cap USDT"
   return 0
 }
 
@@ -794,10 +774,8 @@ cmd_live_start() {
     return 1
   env_override_guard "${FREQTRADE__STAKE_AMOUNT:-}" "${FREQTRADE__MAX_OPEN_TRADES:-}" \
     "${FREQTRADE__DRY_RUN:-}" || return 1
-  leverage_guard "$LIVE_MAX_LEVERAGE" "${FREQTRADE__TRADING_MODE:-}" \
-    "${FREQTRADE__MARGIN_MODE:-}" || return 1
-  exposure_verdict "$STAKE_AMOUNT" "$MAX_OPEN_TRADES" "$LIVE_MAX_LEVERAGE" "$LIVE_MAX_EXPOSURE" ||
-    return 1
+  spot_guard "${FREQTRADE__TRADING_MODE:-}" "${FREQTRADE__MARGIN_MODE:-}" || return 1
+  exposure_verdict "$STAKE_AMOUNT" "$MAX_OPEN_TRADES" "$LIVE_MAX_EXPOSURE" || return 1
   require_engine
 
   set_live_paths
@@ -1448,10 +1426,10 @@ cmd_self_test() {
     return 1
   fi
 
-  # 11. the hard exposure cap: stake_amount x max_open_trades x leverage must stay under
-  # LIVE_MAX_EXPOSURE, so the dry-run defaults (100 x 3) refuse to start live until the
-  # operator picks a size, while the boundary itself passes.
-  rc=0; out="$(exposure_verdict 100 3 1 100 2>&1)" || rc=$?
+  # 11. the hard exposure cap: stake_amount x max_open_trades (leverage is 1 under the
+  # spot pin) must stay under LIVE_MAX_EXPOSURE, so the dry-run defaults (100 x 3) refuse
+  # to start live until the operator picks a size, while the boundary itself passes.
+  rc=0; out="$(exposure_verdict 100 3 100 2>&1)" || rc=$?
   if ((rc == 0)); then
     echo "FAIL: self-test exposure cap allowed 100 x 3 above a 100 USDT cap" >&2
     return 1
@@ -1460,7 +1438,7 @@ cmd_self_test() {
     *"300.00 USDT"*"cap of 100 USDT"*) ;;
     *) echo "FAIL: self-test exposure refusal did not name the exposure and the cap: $out" >&2; return 1 ;;
   esac
-  rc=0; out="$(exposure_verdict 100 1 1 100 2>&1)" || rc=$?
+  rc=0; out="$(exposure_verdict 100 1 100 2>&1)" || rc=$?
   if ((rc != 0)); then
     echo "FAIL: self-test exposure cap rejected exposure exactly at the cap: $out" >&2
     return 1
@@ -1469,108 +1447,59 @@ cmd_self_test() {
     echo "FAIL: self-test exposure pass did not report the exposure: $out" >&2
     return 1
   fi
-  rc=0; out="$(exposure_verdict 50 2 1 100 2>&1)" || rc=$?
+  rc=0; out="$(exposure_verdict 50 2 100 2>&1)" || rc=$?
   if ((rc != 0)); then
     echo "FAIL: self-test exposure cap rejected exposure under the cap: $out" >&2
     return 1
   fi
-  rc=0; out="$(exposure_verdict 100.5 1 1 100 2>&1)" || rc=$?
+  rc=0; out="$(exposure_verdict 100.5 1 100 2>&1)" || rc=$?
   if ((rc == 0)); then
     echo "FAIL: self-test exposure cap allowed exposure a fraction above the cap" >&2
     return 1
   fi
-  rc=0; out="$(exposure_verdict 100 -1 1 1000 2>&1)" || rc=$?
+  rc=0; out="$(exposure_verdict 100 -1 1000 2>&1)" || rc=$?
   if ((rc == 0)); then
     echo "FAIL: self-test exposure cap accepted unlimited (negative) max_open_trades" >&2
     return 1
   fi
-  rc=0; out="$(exposure_verdict abc 3 1 100 2>&1)" || rc=$?
+  rc=0; out="$(exposure_verdict abc 3 100 2>&1)" || rc=$?
   if ((rc == 0)); then
     echo "FAIL: self-test exposure cap accepted a non-numeric stake" >&2
     return 1
   fi
 
-  # leverage is part of the product, not a footnote: 50 x 1 x 2 sits exactly at a 100
-  # cap, while 100 x 2 x 2 = 400 fails and a leverage ceiling below 1 is not a ceiling.
-  rc=0; out="$(exposure_verdict 50 1 2 100 2>&1)" || rc=$?
+  # 12. the spot pin: live writes trading_mode spot, so leverage is structurally 1 and a
+  # strategy cannot multiply real exposure past the cap. What is left to enforce is the pin
+  # itself: an environment override that would switch the engine into futures or margin
+  # behind the generated config is refused, while unset or an explicit spot passes.
+  rc=0; out="$(spot_guard '' '' 2>&1)" || rc=$?
   if ((rc != 0)); then
-    echo "FAIL: self-test exposure cap ignored leverage (50 x 1 x 2 should fit a 100 cap): $out" >&2
+    echo "FAIL: self-test spot guard rejected the unset defaults: $out" >&2
     return 1
   fi
-  if [[ "$out" != *"100.00 USDT"* ]]; then
-    echo "FAIL: self-test exposure pass did not multiply by leverage: $out" >&2
-    return 1
-  fi
-  rc=0; out="$(exposure_verdict 100 2 2 100 2>&1)" || rc=$?
-  if ((rc == 0)); then
-    echo "FAIL: self-test exposure cap ignored leverage (100 x 2 x 2 over a 100 cap)" >&2
-    return 1
-  fi
-  case "$out" in
-    *"leverage 2 = 400.00 USDT"*) ;;
-    *) echo "FAIL: self-test leverage exposure refusal did not name the product: $out" >&2; return 1 ;;
-  esac
-  rc=0; out="$(exposure_verdict 100 1 0.5 100 2>&1)" || rc=$?
-  if ((rc == 0)); then
-    echo "FAIL: self-test exposure cap accepted a leverage ceiling below 1" >&2
-    return 1
-  fi
-  rc=0; out="$(exposure_verdict 100 1 nan 100 2>&1)" || rc=$?
-  if ((rc == 0)); then
-    echo "FAIL: self-test exposure cap accepted a non-numeric leverage ceiling" >&2
-    return 1
-  fi
-
-  # 12. the leverage ceiling: live is pinned to spot (leverage 1), so a declared ceiling
-  # above 1 is refused instead of assumed, and so is an environment override that would
-  # switch the engine into futures behind the generated config. Spot itself passes.
-  rc=0; out="$(leverage_guard 1 '' '' 2>&1)" || rc=$?
+  rc=0; out="$(spot_guard spot '' 2>&1)" || rc=$?
   if ((rc != 0)); then
-    echo "FAIL: self-test leverage guard rejected spot leverage 1: $out" >&2
+    echo "FAIL: self-test spot guard rejected an explicit spot trading mode: $out" >&2
     return 1
   fi
-  rc=0; out="$(leverage_guard 1 spot '' 2>&1)" || rc=$?
-  if ((rc != 0)); then
-    echo "FAIL: self-test leverage guard rejected an explicit spot trading mode: $out" >&2
-    return 1
-  fi
-  rc=0; out="$(leverage_guard 2 '' '' 2>&1)" || rc=$?
+  rc=0; out="$(spot_guard futures '' 2>&1)" || rc=$?
   if ((rc == 0)); then
-    echo "FAIL: self-test leverage guard accepted LIVE_MAX_LEVERAGE 2" >&2
-    return 1
-  fi
-  case "$out" in
-    *"LIVE_MAX_LEVERAGE 2"*"spot-only"*) ;;
-    *) echo "FAIL: self-test leverage refusal did not name the ceiling and spot: $out" >&2; return 1 ;;
-  esac
-  rc=0; out="$(leverage_guard 1 futures '' 2>&1)" || rc=$?
-  if ((rc == 0)); then
-    echo "FAIL: self-test leverage guard allowed a futures trading mode override" >&2
+    echo "FAIL: self-test spot guard allowed a futures trading mode override" >&2
     return 1
   fi
   case "$out" in
     *"FREQTRADE__TRADING_MODE='futures'"*) ;;
-    *) echo "FAIL: self-test leverage refusal did not name the trading-mode override: $out" >&2; return 1 ;;
+    *) echo "FAIL: self-test spot refusal did not name the trading-mode override: $out" >&2; return 1 ;;
   esac
-  rc=0; out="$(leverage_guard 1 '' isolated 2>&1)" || rc=$?
+  rc=0; out="$(spot_guard '' isolated 2>&1)" || rc=$?
   if ((rc == 0)); then
-    echo "FAIL: self-test leverage guard allowed a margin-mode override" >&2
+    echo "FAIL: self-test spot guard allowed a margin-mode override" >&2
     return 1
   fi
   case "$out" in
     *"FREQTRADE__MARGIN_MODE"*) ;;
-    *) echo "FAIL: self-test leverage refusal did not name the margin-mode override: $out" >&2; return 1 ;;
+    *) echo "FAIL: self-test spot refusal did not name the margin-mode override: $out" >&2; return 1 ;;
   esac
-  rc=0; out="$(leverage_guard 0.5 '' '' 2>&1)" || rc=$?
-  if ((rc == 0)); then
-    echo "FAIL: self-test leverage guard accepted a ceiling below 1" >&2
-    return 1
-  fi
-  rc=0; out="$(leverage_guard abc '' '' 2>&1)" || rc=$?
-  if ((rc == 0)); then
-    echo "FAIL: self-test leverage guard accepted a non-numeric ceiling" >&2
-    return 1
-  fi
 
   # 13. environment overrides: the cap is computed from STAKE_AMOUNT and MAX_OPEN_TRADES,
   # and dry_run is what makes this the live mode, so an env var in any of those config keys
@@ -1616,7 +1545,7 @@ cmd_self_test() {
     return 1
   fi
 
-  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits, wrong exit path, a wrong-side stop and a mismatched row fail; live start is refused without CONFIRM_LIVE=1, keys, a real strategy, a leverage ceiling the spot pin can honour, a sizing or dry_run env override, or an exposure under LIVE_MAX_EXPOSURE, and keeps its own spot-only, dry-run-free, credential-free state)"
+  echo "PASS: self-test (closed trade passes; injected ERROR, missing trade, exhausted budget, verify-vs-probe exits, wrong exit path, a wrong-side stop and a mismatched row fail; live start is refused without CONFIRM_LIVE=1, keys, a real strategy, a futures or margin mode env override, a sizing or dry_run env override, or an exposure under LIVE_MAX_EXPOSURE, and keeps its own spot-only, dry-run-free, credential-free state)"
   return 0
 }
 
